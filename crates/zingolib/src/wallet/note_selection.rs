@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use pepper_sync::wallet::{IronwoodNote, OrchardNote, OutputId, OutputInterface, SaplingNote};
 use zcash_client_backend::data_api::{MaxSpendMode, TargetValue};
 use zcash_primitives::transaction::fees::zip317::MARGINAL_FEE;
-use zcash_protocol::ShieldedPool;
+use zcash_protocol::{ShieldedPool, value::MAX_MONEY};
 
 pub(crate) struct Candidate<N> {
     pub(crate) note: N,
@@ -34,21 +34,29 @@ pub(crate) enum Selection {
 
 #[derive(Clone, Copy)]
 enum Budget {
-    Remaining(u64),
+    Remaining { still: u64, room: u64 },
     Covered,
-    Unbounded,
+    AllFunds { room: u64 },
 }
 
 impl Budget {
     fn toward(target: u64) -> Self {
-        Budget::Remaining(target).less(0)
+        Budget::Remaining {
+            still: target,
+            room: MAX_MONEY,
+        }
+        .less(0)
     }
 
     fn less(self, value: u64) -> Self {
         match self {
-            Budget::Remaining(still) if value < still => Budget::Remaining(still - value),
-            Budget::Remaining(_) => Budget::Covered,
-            Budget::Covered | Budget::Unbounded => self,
+            Budget::Remaining { still, room } if value < still => Budget::Remaining {
+                still: still - value,
+                room: room - value,
+            },
+            Budget::Remaining { .. } => Budget::Covered,
+            Budget::AllFunds { room } => Budget::AllFunds { room: room - value },
+            Budget::Covered => self,
         }
     }
 }
@@ -91,7 +99,7 @@ pub(crate) fn select(
             (&BUDGETED_STAGES[..], Budget::toward(at_least.into_u64()))
         }
         TargetValue::AllFunds(MaxSpendMode::MaxSpendable) => {
-            (&ALL_FUNDS_STAGES[..], Budget::Unbounded)
+            (&ALL_FUNDS_STAGES[..], Budget::AllFunds { room: MAX_MONEY })
         }
         TargetValue::AllFunds(MaxSpendMode::Everything) => {
             return Selection::EverythingUnsupported;
@@ -102,9 +110,9 @@ pub(crate) fn select(
         budget = pick_pool(pool, stage, &mut candidates, &mut notes, budget);
     }
     match budget {
-        Budget::Remaining(_) => Selection::Insufficient { notes },
+        Budget::Remaining { .. } => Selection::Insufficient { notes },
         Budget::Covered => Selection::Sufficient { notes },
-        Budget::Unbounded => Selection::AllSpendable { notes },
+        Budget::AllFunds { .. } => Selection::AllSpendable { notes },
     }
 }
 
@@ -202,12 +210,15 @@ impl<N: OutputInterface> Admitted<N> {
     fn take(&mut self, budget: Budget) -> Option<Candidate<N>> {
         let value = match budget {
             Budget::Covered => return None,
-            Budget::Unbounded => *self.0.keys().next()?,
-            Budget::Remaining(still) => {
+            Budget::AllFunds { room } => *self.0.range(..=room).next_back()?.0,
+            Budget::Remaining { still, room } => {
                 let covering = still + MARGINAL_FEE.into_u64() + 1;
-                match self.0.range(covering..).next() {
+                let covering_note = (covering <= room)
+                    .then(|| self.0.range(covering..=room).next())
+                    .flatten();
+                match covering_note {
                     Some((&value, _)) => value,
-                    None => *self.0.keys().next_back()?,
+                    None => *self.0.range(..=room).next_back()?.0,
                 }
             }
         };
@@ -225,7 +236,7 @@ mod tests {
     use std::collections::{BTreeSet, HashSet};
 
     use zcash_protocol::consensus::BlockHeight;
-    use zcash_protocol::value::Zatoshis;
+    use zcash_protocol::value::{COIN, MAX_MONEY, Zatoshis};
 
     use super::*;
     use crate::testutils::synthetic_wallet::SyntheticWalletBuilder;
@@ -246,6 +257,35 @@ mod tests {
             .ironwood_note(70_000)
             .orchard_note(5_000)
             .build()
+    }
+
+    #[test]
+    fn all_funds_selection_keeps_the_transaction_within_the_money_limit() {
+        let wallet = SyntheticWalletBuilder::new(zingo_test_vectors::seeds::HOSPITAL_MUSEUM_SEED)
+            .tip(20)
+            .ironwood_note(MAX_MONEY / 2 + COIN)
+            .ironwood_note(MAX_MONEY / 2 + COIN)
+            .build();
+        let Selection::AllSpendable { notes } = select(
+            TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+            &[ShieldedPool::Ironwood],
+            candidates_of(&wallet),
+        ) else {
+            panic!("the wallet has eligible Ironwood notes");
+        };
+        assert_eq!(values(&notes.ironwood), [MAX_MONEY / 2 + COIN]);
+    }
+
+    #[test]
+    fn money_limit_target_does_not_search_past_remaining_room() {
+        let Selection::Insufficient { notes } = select(
+            at_least(MAX_MONEY),
+            &[ShieldedPool::Ironwood],
+            candidates_of(&funded_wallet()),
+        ) else {
+            panic!("the wallet cannot cover the money limit");
+        };
+        assert_eq!(values(&notes.ironwood), [70_000]);
     }
 
     fn candidates_of(wallet: &LightWallet) -> Candidates {
@@ -507,12 +547,16 @@ mod tests {
     }
 
     #[test]
-    fn unbounded_pick_takes_every_admitted_note_by_rising_value() {
+    fn all_funds_pick_takes_every_admitted_note_by_falling_value() {
         let candidates = candidates_of(&ladder_wallet()).orchard;
-        let pick = pick(candidates, Budget::Unbounded, Stage::AnyReserved);
-        assert_eq!(values(&pick.taken), [10_000, 30_000, 90_000]);
+        let pick = pick(
+            candidates,
+            Budget::AllFunds { room: MAX_MONEY },
+            Stage::AnyReserved,
+        );
+        assert_eq!(values(&pick.taken), [90_000, 30_000, 10_000]);
         assert!(pick.left.is_empty());
-        assert!(matches!(pick.budget, Budget::Unbounded));
+        assert!(matches!(pick.budget, Budget::AllFunds { .. }));
     }
 
     fn twin_wallet() -> LightWallet {
@@ -533,9 +577,13 @@ mod tests {
         let by_id: Vec<OutputId> = candidate_ids(&candidates).into_iter().collect();
         assert_eq!(by_id.len(), 2);
 
-        let unbounded = pick(candidates, Budget::Unbounded, Stage::AnyReserved);
-        assert_eq!(taken_ids(&unbounded.taken), by_id);
-        assert!(unbounded.left.is_empty());
+        let all_funds = pick(
+            candidates,
+            Budget::AllFunds { room: MAX_MONEY },
+            Stage::AnyReserved,
+        );
+        assert_eq!(taken_ids(&all_funds.taken), by_id);
+        assert!(all_funds.left.is_empty());
 
         let candidates = candidates_of(&twin_wallet()).orchard;
         let budgeted = pick(candidates, Budget::toward(20_000), Stage::AnyReserved);

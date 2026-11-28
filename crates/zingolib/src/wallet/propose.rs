@@ -429,11 +429,35 @@ mod send_all_correction {
 
 #[cfg(test)]
 mod test {
+    use zcash_protocol::value::{COIN, MAX_MONEY};
     use zcash_protocol::{PoolType, ShieldedPool};
 
+    use super::recipient_amount;
     use crate::testutils::lightclient::from_inputs::transaction_request_from_send_inputs;
     use crate::testutils::synthetic_wallet::{self, SyntheticWalletBuilder};
     use crate::wallet::keys::unified::ReceiverSelection;
+
+    #[test]
+    fn send_all_proposes_a_capped_payment_from_a_large_wallet() {
+        let note = MAX_MONEY / 3 + COIN;
+        let mut wallet =
+            SyntheticWalletBuilder::new(zingo_test_vectors::seeds::HOSPITAL_MUSEUM_SEED)
+                .tip(20)
+                .ironwood_note(note)
+                .ironwood_note(note)
+                .ironwood_note(note)
+                .build();
+        let address = zcash_address::ZcashAddress::try_from_encoded(
+            &wallet.get_address(PoolType::Shielded(ShieldedPool::Ironwood)),
+        )
+        .expect("the synthetic wallet generated an Ironwood address");
+
+        let proposal = wallet
+            .create_send_all_proposal(address, None, zip32::AccountId::ZERO)
+            .expect("two notes fit one valid transaction");
+        assert!(recipient_amount(&proposal) > zcash_protocol::value::Zatoshis::ZERO);
+        assert!(recipient_amount(&proposal).into_u64() <= MAX_MONEY);
+    }
 
     /// Paying a unified address must target its best receiver: Orchard
     /// whenever the UA carries an orchard receiver, Sapling only when that

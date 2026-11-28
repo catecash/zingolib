@@ -39,7 +39,7 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::proposal::Proposal;
 use zcash_client_backend::zip321::TransactionRequest;
 use zcash_protocol::memo::MemoBytes;
-use zcash_protocol::value::Zatoshis;
+use zcash_protocol::value::{MAX_MONEY, Zatoshis};
 use zcash_protocol::{PoolType, ShieldedPool};
 use zcash_transparent::address::TransparentAddress;
 use zingolib::config;
@@ -3159,10 +3159,26 @@ pub fn get_spendable_balance_with_address(address: String) -> Result<String, Zin
 
 #[uniffi::export]
 pub fn get_spendable_balance_total() -> Result<String, ZingolibError> {
-    let balance = with_wallet(|wallet| wallet.shielded_spendable_balance(AccountId::ZERO, false))?
-        .map_err(|e| ZingolibError::read(&e))?;
+    let balance = with_wallet(|wallet| {
+        if matches!(
+            wallet.chain_type(),
+            ChainType::CatecashDevnet | ChainType::CatecashTestnet | ChainType::CatecashMainnet
+        ) {
+            wallet
+                .shielded_spendable_balance_wide(AccountId::ZERO, false)
+                .map(|amount| amount.min(u128::from(MAX_MONEY)))
+                .and_then(|amount| {
+                    u64::try_from(amount).map_err(|_| wallet::error::BalanceError::Overflow)
+                })
+        } else {
+            wallet
+                .shielded_spendable_balance(AccountId::ZERO, false)
+                .map(Zatoshis::into_u64)
+        }
+    })?
+    .map_err(|error| ZingolibError::read(&error))?;
     Ok(object! {
-        "spendable_balance" => balance.into_u64(),
+        "spendable_balance" => balance,
     }
     .pretty(2))
 }

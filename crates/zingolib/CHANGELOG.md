@@ -147,6 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names it through `zingolib` or `zl-common`.
 
 ### Fixed
+- Catecash wallets whose shielded balance exceeds 21 million CATE can
+  calculate spendable funds. Note selection keeps each send within the
+  transaction amount limit and leaves the remaining notes for later sends.
 - Catecash transparent mining rewards enter the confirmed balance and shield
   proposals after 240 blocks, matching the Catecash node's maturity rule.
 - Wallet saves on Unix write through an owner-only temporary file and keep

@@ -550,17 +550,31 @@ impl LightWallet {
     where
         N: NoteInterface,
     {
+        let balance =
+            self.spendable_balance_wide::<N>(account_id, include_potentially_spent_notes)?;
+        let narrow = u64::try_from(balance).map_err(|_| BalanceError::Overflow)?;
+        Ok(utils::conversion::zatoshis_from_u64(narrow)?)
+    }
+
+    fn spendable_balance_wide<N>(
+        &self,
+        account_id: zip32::AccountId,
+        include_potentially_spent_notes: bool,
+    ) -> Result<u128, BalanceError>
+    where
+        N: NoteInterface,
+    {
         let Some(spend_evidence_floor) = self.spend_evidence_floor(false) else {
-            return Ok(Zatoshis::ZERO);
+            return Ok(0);
         };
         let Some((_, anchor_height)) = self
             .get_target_and_anchor_heights(self.wallet_settings.min_confirmations)
             .expect("infallible")
         else {
-            return Ok(Zatoshis::ZERO);
+            return Ok(0);
         };
 
-        let spendable_balance = self.get_filtered_balance::<N, _>(
+        self.get_filtered_balance_wide::<N, _>(
             |note, transaction: &TransactionRecord| {
                 N::value(note) > MARGINAL_FEE.into_u64()
                     && transaction.status().is_confirmed()
@@ -575,9 +589,7 @@ impl LightWallet {
                         ))
             },
             account_id,
-        )?;
-
-        Ok(spendable_balance)
+        )
     }
 
     /// Returns total spendable balance of all shielded pools of a given `account_id`.
@@ -594,36 +606,67 @@ impl LightWallet {
         account_id: zip32::AccountId,
         include_potentially_spent_notes: bool,
     ) -> Result<Zatoshis, BalanceError> {
-        let ironwood_balance = match self
-            .spendable_balance::<IronwoodNote>(account_id, include_potentially_spent_notes)
-        {
-            Ok(zats) => Ok(zats),
-            Err(BalanceError::KeyError(KeyError::NoViewCapability)) => Ok(Zatoshis::ZERO),
-            Err(e) => Err(e),
-        }?;
-        let orchard_balance = match self
-            .spendable_balance::<OrchardNote>(account_id, include_potentially_spent_notes)
-        {
-            Ok(zats) => Ok(zats),
-            Err(BalanceError::KeyError(KeyError::NoViewCapability)) => Ok(Zatoshis::ZERO),
-            Err(e) => Err(e),
-        }?;
-        let sapling_balance = match self
-            .spendable_balance::<SaplingNote>(account_id, include_potentially_spent_notes)
-        {
-            Ok(zats) => Ok(zats),
-            Err(BalanceError::KeyError(KeyError::NoViewCapability)) => Ok(Zatoshis::ZERO),
-            Err(e) => Err(e),
-        }?;
+        let balance =
+            self.shielded_spendable_balance_wide(account_id, include_potentially_spent_notes)?;
+        let narrow = u64::try_from(balance).map_err(|_| BalanceError::Overflow)?;
+        Ok(utils::conversion::zatoshis_from_u64(narrow)?)
+    }
 
-        (orchard_balance + sapling_balance)
-            .and_then(|balance| balance + ironwood_balance)
-            .ok_or(BalanceError::Overflow)
+    pub fn shielded_spendable_balance_wide(
+        &self,
+        account_id: zip32::AccountId,
+        include_potentially_spent_notes: bool,
+    ) -> Result<u128, BalanceError> {
+        let ironwood =
+            self.spendable_pool_wide::<IronwoodNote>(account_id, include_potentially_spent_notes)?;
+        let orchard =
+            self.spendable_pool_wide::<OrchardNote>(account_id, include_potentially_spent_notes)?;
+        let sapling =
+            self.spendable_pool_wide::<SaplingNote>(account_id, include_potentially_spent_notes)?;
+        checked_sum_atomic([ironwood, orchard, sapling])
+    }
+
+    fn spendable_pool_wide<N>(
+        &self,
+        account_id: zip32::AccountId,
+        include_potentially_spent_notes: bool,
+    ) -> Result<u128, BalanceError>
+    where
+        N: NoteInterface,
+    {
+        match self.spendable_balance_wide::<N>(account_id, include_potentially_spent_notes) {
+            Ok(balance) => Ok(balance),
+            Err(BalanceError::KeyError(KeyError::NoViewCapability)) => Ok(0),
+            Err(error) => Err(error),
+        }
     }
 }
 
 #[cfg(any(test, feature = "testutils"))]
 mod test {
+    #[cfg(test)]
+    use zcash_protocol::value::{COIN, MAX_MONEY};
+
+    #[cfg(test)]
+    use crate::testutils::synthetic_wallet::SyntheticWalletBuilder;
+
+    #[test]
+    fn spendable_balance_above_the_money_limit_has_a_wide_total() {
+        let note = MAX_MONEY / 2 + COIN;
+        let wallet = SyntheticWalletBuilder::new(zingo_test_vectors::seeds::HOSPITAL_MUSEUM_SEED)
+            .tip(20)
+            .ironwood_note(note)
+            .ironwood_note(note)
+            .build();
+
+        assert_eq!(
+            wallet
+                .shielded_spendable_balance_wide(zip32::AccountId::ZERO, false)
+                .expect("the synthetic wallet has scanned spendable notes"),
+            u128::from(note) * 2
+        );
+    }
+
     #[test]
     fn tests_that_catecash_aggregate_crosses_legacy_money_cap() {
         let balance = super::checked_sum_atomic([2_100_000_000_000_000; 5]);
