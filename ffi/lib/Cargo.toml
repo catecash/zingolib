@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 zingolib = { workspace = true, features = ["nym", "perspective"] }
+catecash-browser-engine = { path = "../../../catecash-chrome-wallet/engine" }
 pepper-sync = { workspace = true }
 
 zcash_keys = { workspace = true }
@@ -27,6 +28,8 @@ log = { workspace = true }
 uniffi = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "time"] }
 serde_json = { workspace = true }
+serde = { workspace = true }
+rand = { workspace = true }
 zip32 = { workspace = true }
 thiserror = { workspace = true }
 once_cell = { workspace = true }

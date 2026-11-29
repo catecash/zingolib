@@ -82,6 +82,11 @@ preview_send(send_json: String) -> Result<String, ZingolibError>
 preview_send_all(address: String, memo: String) -> Result<String, ZingolibError>
 preview_shield() -> Result<String, ZingolibError>
 send_swap_deposit(vault_address: String, amount: u64, memo_hex: String) -> Result<String, ZingolibError>
+catecash_swap_public_key(address: String) -> Result<String, ZingolibError>
+catecash_swap_prepare(address: String, request: String) -> Result<String, ZingolibError>
+catecash_swap_claim(address: String, request: String) -> Result<String, ZingolibError>
+catecash_swap_lock(request: String) -> Result<String, ZingolibError>
+catecash_swap_secret() -> String
 plan_orchard_drain() -> Result<String, ZingolibError>
 drain_orchard_to_ironwood() -> Result<String, ZingolibError>
 drain_status() -> Result<String, ZingolibError>

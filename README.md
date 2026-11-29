@@ -42,6 +42,8 @@ crates, such as `zingolib-nym-proxy-ffi`.
 
 # Security Vulnerability Disclosure
 
+[Get started with Codex](CODEX.md): installation, credentials, launch, and monitoring.
+
 If you believe you have discovered a security issue, please contact us at:
 
 zingodisclosure@proton.me

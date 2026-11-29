@@ -23,8 +23,10 @@ use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::builder::TransparentSigningSet;
 use zcash_transparent::bundle::{OutPoint, TxOut};
 use zcash_transparent::keys::TransparentKeyScope;
+use zcash_protocol::consensus::Parameters;
 
 use pepper_sync::keys::transparent::TransparentAddressId;
+use pepper_sync::wallet::KeyIdInterface;
 
 use super::LightWallet;
 use super::error::{KeyError, WalletError};
@@ -122,6 +124,22 @@ fn transparent_only_build_config() -> BuildConfig {
 }
 
 impl LightWallet {
+    pub fn catecash_swap_key(&self, encoded_address: &str) -> Result<[u8; 32], WalletError> {
+        if self.chain_type != crate::config::ChainType::CatecashMainnet {
+            return Err(WalletError::TransparentBuild("Catecash swaps require Mainnet".into()));
+        }
+        let address = crate::wallet::keys::transparent_address_from_encoded(
+            self.chain_type.network_type(), encoded_address,
+        ).map_err(|e| WalletError::TransparentBuild(e.to_string()))?;
+        let id = self.is_transparent_wallet_address(&address).ok_or_else(||
+            WalletError::TransparentBuild("swap address is outside this wallet".into()))?;
+        let spending = self.unified_spending_key(id.account_id())?;
+        let secret = spending.transparent().derive_secret_key(
+            TransparentKeyScope::from(id.scope()), id.address_index(),
+        ).map_err(|e| WalletError::TransparentBuild(e.to_string()))?;
+        Ok(secret.to_secret_bytes())
+    }
+
     fn unified_spending_key(
         &self,
         account_id: zip32::AccountId,
@@ -343,6 +361,7 @@ impl LightWallet {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use zcash_protocol::value::Zatoshis;
     use zcash_transparent::address::TransparentAddress;
     use zcash_transparent::bundle::{OutPoint, TxOut};
@@ -355,6 +374,30 @@ mod tests {
     const TIP: u32 = 20;
     /// A payload under the 80-byte limit.
     const PAYLOAD: &[u8] = b"zingolib op_return payload";
+
+    #[test]
+    fn catecash_swap_key_matches_the_wallet_address() {
+        let wallet = LightWallet::new(
+            crate::config::ChainType::CatecashMainnet,
+            crate::config::WalletConfig::MnemonicPhrase {
+                mnemonic_phrase: zingo_test_vectors::seeds::HOSPITAL_MUSEUM_SEED.to_string(),
+                no_of_accounts: NonZeroU32::new(1).expect("one is nonzero"),
+                birthday: 1,
+                wallet_settings: crate::wallet::WalletSettings::default(),
+            },
+        ).expect("the known seed constructs a Catecash wallet");
+        let address = wallet.transparent_addresses().values().next()
+            .expect("the seed wallet has one transparent address");
+        let secret = secp256k1::SecretKey::from_secret_bytes(
+            wallet.catecash_swap_key(address).expect("the address belongs to the wallet"),
+        ).expect("the derived key is a valid secp256k1 key");
+        let public = secp256k1::PublicKey::from_secret_key(&secret);
+        let decoded = crate::wallet::keys::transparent_address_from_encoded(
+            zcash_protocol::consensus::NetworkType::CatecashMainnet, address,
+        ).expect("the wallet address is valid");
+        assert_eq!(decoded, TransparentAddress::from_pubkey(&public));
+        assert!(wallet.catecash_swap_key("invalid address").is_err());
+    }
 
     const SWAP_MEMO: &[u8] =
         b"OUT:3D67564CCA60B96A6A00D4D2CD81E1EA4AD052F3D7118CCBD2C9294A9D0C3B8A";

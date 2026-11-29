@@ -1092,6 +1092,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "catecash-browser-engine"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "hex",
+ "incrementalmerkletree",
+ "jubjub",
+ "orchard",
+ "rand 0.10.2",
+ "rand_chacha 0.10.0",
+ "sapling-crypto",
+ "secp256k1 0.33.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "zcash_address",
+ "zcash_note_encryption",
+ "zcash_primitives",
+ "zcash_protocol",
+ "zcash_script",
+ "zcash_transparent",
+ "zip32",
+]
+
+[[package]]
 name = "catecash-miner-transfer"
 version = "0.1.0"
 dependencies = [
@@ -2342,7 +2367,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3419,7 +3444,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tokio",
  "tower-service",
  "tracing",
@@ -7005,7 +7030,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls 0.23.46",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror 2.0.19",
  "tokio",
  "tracing",
@@ -7044,9 +7069,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7574,7 +7599,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8879,7 +8904,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10895,9 +10920,9 @@ dependencies = [
 
 [[package]]
 name = "zcash_script"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10106859d08a2a4119af8a0fa8db72afe35647768b562f94b7a2124adad41275"
+checksum = "6944ad759dda9a90e8f004cd9cc52987c563d176b9fd80d1c93cace3bf775eda"
 dependencies = [
  "bip32 0.6.0",
  "bitflags 2.13.1",
@@ -11154,6 +11179,7 @@ name = "zingolib-ffi"
 version = "2.0.0"
 dependencies = [
  "android_logger 0.11.3",
+ "catecash-browser-engine",
  "hex",
  "http 1.5.0",
  "json",
@@ -11162,6 +11188,8 @@ dependencies = [
  "once_cell",
  "pepper-sync",
  "quote",
+ "rand 0.10.2",
+ "serde",
  "serde_json",
  "syn 2.0.119",
  "thiserror 2.0.19",

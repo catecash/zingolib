@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `LightWallet::catecash_swap_key` derives the signing key for a wallet-owned
+  Mainnet transparent address for the mobile swap binding.
 - The local Catecash mainnet candidate has a distinct wallet chain identity,
   branch ID, genesis check, wallet file tag, and storage name. It has no
   a named indexer for candidate-network use while the parameters remain provisional.
