@@ -114,14 +114,31 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     println!(
-        "network: {}\nrecipient: {}\namount: {}.{:08} CATE\nconfirmed Ironwood balance: {:?}\nmode: {}",
+        "network: {}\nrecipient: {}\namount: {}.{:08} CATE\nconfirmed Ironwood balance: {:?}\nconfirmed transparent balance: {:?}\nmode: {}",
         args.chain,
         args.to,
         args.amount_zat / ZAT_PER_CATE,
         args.amount_zat % ZAT_PER_CATE,
         balance.confirmed_ironwood_balance,
+        balance.confirmed_transparent_balance,
         if args.send { "broadcast" } else { "preview" }
     );
+    let shielded = [
+        balance.confirmed_ironwood_balance,
+        balance.confirmed_orchard_balance,
+        balance.confirmed_sapling_balance,
+    ].into_iter().flatten().fold(0_u64, |sum, value| sum.saturating_add(value.into_u64()));
+    if args.send && shielded <= args.amount_zat
+        && balance.confirmed_transparent_balance.is_some_and(|value| value.into_u64() > 0) {
+        let shield = client.quick_shield(zip32::AccountId::ZERO).await;
+        client.flush().await.map_err(|e| e.to_string())?;
+        let txids = shield.map_err(|e| format!("shielding result uncertain: {e:?}; check wallet history before retrying"))?;
+        for txid in txids.iter() {
+            println!("shield txid: {txid}");
+        }
+        println!("Wait for the shield transaction to confirm, then rerun the sender. No recipient payment was sent.");
+        return Ok(());
+    }
     let result = if args.send {
         let amount = Zatoshis::from_u64(args.amount_zat).map_err(|e| e.to_string())?;
         let payment = Payment::new(recipient, Some(amount), None, None, None, vec![])
