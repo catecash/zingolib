@@ -11,6 +11,7 @@ use android_logger::{Config, FilterBuilder};
 #[cfg(target_os = "android")]
 use log::Level;
 
+use serde::{Serialize, de::DeserializeOwned};
 use std::any::Any;
 use std::backtrace::Backtrace;
 use std::cell::RefCell;
@@ -20,7 +21,6 @@ use std::path::PathBuf;
 use std::sync::Once;
 use std::sync::RwLock;
 use std::time::Duration;
-use serde::{Serialize, de::DeserializeOwned};
 
 use json::object;
 use once_cell::sync::Lazy;
@@ -3881,24 +3881,58 @@ pub fn send_swap_deposit(
     })
 }
 
+/// Sends a Devnet CATE-20 transfer from a wallet-owned transparent address.
+#[uniffi::export]
+pub fn send_cate20_transfer(
+    source: String,
+    ticker: String,
+    amount: String,
+    nonce: String,
+    recipient: String,
+) -> Result<String, ZingolibError> {
+    with_initialized_lightclient(|lightclient| {
+        RT.block_on(async move {
+            lightclient
+                .send_token_transfer(&source, &ticker, &amount, &nonce, &recipient)
+                .await
+                .map(|txid| txid.to_string())
+                .map_err(ffi_error)
+        })
+    })
+}
+
 fn swap_key_hex(address: &str) -> Result<String, ZingolibError> {
     with_wallet(|wallet| wallet.catecash_swap_key(address))?
         .map(hex::encode)
         .map_err(|e| ZingolibError::Wallet(e.to_string()))
 }
 
-fn swap_request<T: DeserializeOwned>(address: &str, request: &str, key_name: &str) -> Result<T, ZingolibError> {
-    let mut fields: serde_json::Value = serde_json::from_str(request)
-        .map_err(in_context(ZingolibError::InvalidInput, "invalid swap request"))?;
-    let object = fields.as_object_mut().ok_or_else(||
-        ZingolibError::InvalidInput("swap request must be an object".into()))?;
-    object.insert(key_name.into(), serde_json::Value::String(swap_key_hex(address)?));
-    serde_json::from_value(fields).map_err(in_context(ZingolibError::InvalidInput, "invalid swap terms"))
+fn swap_request<T: DeserializeOwned>(
+    address: &str,
+    request: &str,
+    key_name: &str,
+) -> Result<T, ZingolibError> {
+    let mut fields: serde_json::Value = serde_json::from_str(request).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid swap request",
+    ))?;
+    let object = fields
+        .as_object_mut()
+        .ok_or_else(|| ZingolibError::InvalidInput("swap request must be an object".into()))?;
+    object.insert(
+        key_name.into(),
+        serde_json::Value::String(swap_key_hex(address)?),
+    );
+    serde_json::from_value(fields).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid swap terms",
+    ))
 }
 
 fn swap_json<T: Serialize>(result: Result<T, String>) -> Result<String, ZingolibError> {
     let swap = result.map_err(ZingolibError::InvalidInput)?;
-    serde_json::to_string(&swap).map_err(in_context(ZingolibError::Read, "swap serialization failed"))
+    serde_json::to_string(&swap)
+        .map_err(in_context(ZingolibError::Read, "swap serialization failed"))
 }
 
 #[uniffi::export]

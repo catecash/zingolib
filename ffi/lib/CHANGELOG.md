@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `send_cate20_transfer` signs and broadcasts a Devnet CATE-20 transfer
+  from a wallet-owned transparent address and returns its transaction ID.
 - `catecash_swap_public_key`, `catecash_swap_prepare`, `catecash_swap_claim`, and
   `catecash_swap_lock`, and `catecash_swap_secret` support the fixed-rate Catecash Mainnet HTLC. The native
   wallet derives its signing key for a wallet-owned transparent address and

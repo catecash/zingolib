@@ -82,6 +82,7 @@ preview_send(send_json: String) -> Result<String, ZingolibError>
 preview_send_all(address: String, memo: String) -> Result<String, ZingolibError>
 preview_shield() -> Result<String, ZingolibError>
 send_swap_deposit(vault_address: String, amount: u64, memo_hex: String) -> Result<String, ZingolibError>
+send_cate20_transfer(source: String, ticker: String, amount: String, nonce: String, recipient: String) -> Result<String, ZingolibError>
 catecash_swap_public_key(address: String) -> Result<String, ZingolibError>
 catecash_swap_prepare(address: String, request: String) -> Result<String, ZingolibError>
 catecash_swap_claim(address: String, request: String) -> Result<String, ZingolibError>

@@ -682,6 +682,26 @@ impl LightClient {
         reports
     }
 
+    /// Signs and transmits a Devnet CATE-20 transfer from one wallet-owned transparent address.
+    pub async fn send_token_transfer(
+        &mut self,
+        source: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        recipient: &str,
+    ) -> Result<TxId, LightClientError> {
+        let _sync_guard = self.pause_sync_scoped().ok();
+        let txid = self
+            .wallet()
+            .write()
+            .await
+            .build_token_transfer(source, ticker, amount, nonce, recipient)
+            .map_err(SendError::OpReturn)?;
+        self.transmit_transactions(NonEmpty::new(txid)).await?;
+        Ok(txid)
+    }
+
     /// Reserves the source address of `proposal`, transmits its deshield,
     /// then builds and transmits the OP_RETURN send that spends it.
     ///

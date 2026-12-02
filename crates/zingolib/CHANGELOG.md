@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Devnet CATE-20 transfers can be signed from a wallet-owned transparent
+  address, with the token record in an OP_RETURN and the CATE remainder
+  returned to that address.
 - `LightWallet::catecash_swap_key` derives the signing key for a wallet-owned
   Mainnet transparent address for the mobile swap binding.
 - The local Catecash mainnet candidate has a distinct wallet chain identity,

@@ -13,20 +13,23 @@
 //! transaction.
 
 use thiserror::Error;
+use zcash_address::ZcashAddress;
+use zcash_keys::address::Address;
 
 use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::builder::{BuildConfig, Builder, BundlePadding};
 use zcash_primitives::transaction::{Transaction, TxId};
+use zcash_protocol::consensus::Parameters;
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::builder::TransparentSigningSet;
 use zcash_transparent::bundle::{OutPoint, TxOut};
 use zcash_transparent::keys::TransparentKeyScope;
-use zcash_protocol::consensus::Parameters;
 
 use pepper_sync::keys::transparent::TransparentAddressId;
 use pepper_sync::wallet::KeyIdInterface;
+use pepper_sync::wallet::OutputInterface;
 
 use super::LightWallet;
 use super::error::{KeyError, WalletError};
@@ -123,20 +126,165 @@ fn transparent_only_build_config() -> BuildConfig {
     }
 }
 
+fn p2pkh_address(
+    network: zcash_protocol::consensus::NetworkType,
+    encoded: &str,
+) -> Result<TransparentAddress, WalletError> {
+    let parsed = ZcashAddress::try_from_encoded(encoded)
+        .map_err(|e| WalletError::TransparentBuild(e.to_string()))?;
+    let address = parsed
+        .convert_if_network::<Address>(network)
+        .map_err(|e| WalletError::TransparentBuild(format!("address network: {e:?}")))?;
+    match address {
+        Address::Transparent(address @ TransparentAddress::PublicKeyHash(_)) => Ok(address),
+        _ => Err(WalletError::TransparentBuild(
+            "a P2PKH address is required".into(),
+        )),
+    }
+}
+
+fn token_transfer_payload(
+    ticker: &str,
+    amount: &str,
+    nonce: &str,
+    recipient_hash: [u8; 20],
+) -> Result<OpReturnData, WalletError> {
+    if ticker.is_empty()
+        || ticker.len() > 8
+        || !ticker
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    {
+        return Err(WalletError::TransparentBuild(
+            "invalid CATE-20 ticker".into(),
+        ));
+    }
+    let amount = amount
+        .parse::<u128>()
+        .map_err(|_| WalletError::TransparentBuild("invalid CATE-20 amount".into()))?;
+    if amount == 0 {
+        return Err(WalletError::TransparentBuild(
+            "CATE-20 amount must be positive".into(),
+        ));
+    }
+    let nonce = nonce
+        .parse::<u64>()
+        .map_err(|_| WalletError::TransparentBuild("invalid CATE-20 nonce".into()))?;
+    let mut payload = [0u8; 58];
+    payload[..6].copy_from_slice(b"CAT2\x01\x03");
+    payload[6..6 + ticker.len()].copy_from_slice(ticker.as_bytes());
+    payload[14..30].copy_from_slice(&amount.to_be_bytes());
+    payload[30..38].copy_from_slice(&nonce.to_be_bytes());
+    payload[38..].copy_from_slice(&recipient_hash);
+    OpReturnData::new(payload.to_vec()).map_err(|e| WalletError::TransparentBuild(e.to_string()))
+}
+
 impl LightWallet {
+    /// Encodes a Devnet CATE-20 transfer and spends CATE from the token source address.
+    pub fn build_token_transfer(
+        &mut self,
+        source: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        recipient: &str,
+    ) -> Result<TxId, WalletError> {
+        if source == recipient {
+            return Err(WalletError::TransparentBuild(
+                "CATE-20 cannot transfer to its source address".into(),
+            ));
+        }
+        let TransparentAddress::PublicKeyHash(hash) =
+            p2pkh_address(self.chain_type.network_type(), recipient)?
+        else {
+            unreachable!()
+        };
+        let data = token_transfer_payload(ticker, amount, nonce, hash)?;
+        self.build_token_record(source, &data)
+    }
+
+    /// Builds a CATE-20 record using one confirmed wallet coin and returns the remainder to its source address.
+    fn build_token_record(
+        &mut self,
+        encoded_source: &str,
+        data: &OpReturnData,
+    ) -> Result<TxId, WalletError> {
+        if self.chain_type != crate::config::ChainType::CatecashDevnet {
+            return Err(WalletError::TransparentBuild(
+                "CATE-20 sends require Devnet".into(),
+            ));
+        }
+        let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
+        let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
+            WalletError::TransparentBuild("token source address is outside this wallet".into())
+        })?;
+        let target_height = self
+            .get_migration_heights()?
+            .ok_or(WalletError::NoSyncData)?
+            .0;
+        let fee = self.op_return_send_fee(&source, data, target_height)?;
+        let fee_u64 = fee.into_u64();
+        let coin = self
+            .spendable_transparent_coins(target_height, false, false)
+            .into_iter()
+            .filter(|coin| coin.address() == encoded_source)
+            .filter(|coin| {
+                self.output_transaction(*coin)
+                    .transaction()
+                    .transparent_bundle()
+                    .is_some_and(|bundle| !bundle.is_coinbase())
+            })
+            .filter(|coin| {
+                self.output_transaction(*coin)
+                    .status()
+                    .get_confirmed_height()
+                    .is_some_and(|height| {
+                        u32::from(target_height).saturating_sub(u32::from(height)) >= 10
+                    })
+            })
+            .filter(|coin| coin.value() >= fee_u64 + 1_000)
+            .min_by_key(|coin| coin.value())
+            .ok_or_else(|| {
+                WalletError::TransparentBuild(
+                    "a confirmed non-coinbase CATE output is needed for the token fee".into(),
+                )
+            })?;
+        let amount = Zatoshis::from_u64(coin.value() - fee_u64)?;
+        let outpoint = coin.output_id().into();
+        let txout = TxOut::new(Zatoshis::from_u64(coin.value())?, coin.script().clone());
+        self.build_op_return_send(
+            address_id.account_id(),
+            address_id,
+            outpoint,
+            txout,
+            &source,
+            amount,
+            data,
+            target_height,
+        )
+    }
+
     pub fn catecash_swap_key(&self, encoded_address: &str) -> Result<[u8; 32], WalletError> {
         if self.chain_type != crate::config::ChainType::CatecashMainnet {
-            return Err(WalletError::TransparentBuild("Catecash swaps require Mainnet".into()));
+            return Err(WalletError::TransparentBuild(
+                "Catecash swaps require Mainnet".into(),
+            ));
         }
         let address = crate::wallet::keys::transparent_address_from_encoded(
-            self.chain_type.network_type(), encoded_address,
-        ).map_err(|e| WalletError::TransparentBuild(e.to_string()))?;
-        let id = self.is_transparent_wallet_address(&address).ok_or_else(||
-            WalletError::TransparentBuild("swap address is outside this wallet".into()))?;
+            self.chain_type.network_type(),
+            encoded_address,
+        )
+        .map_err(|e| WalletError::TransparentBuild(e.to_string()))?;
+        let id = self
+            .is_transparent_wallet_address(&address)
+            .ok_or_else(|| {
+                WalletError::TransparentBuild("swap address is outside this wallet".into())
+            })?;
         let spending = self.unified_spending_key(id.account_id())?;
-        let secret = spending.transparent().derive_secret_key(
-            TransparentKeyScope::from(id.scope()), id.address_index(),
-        ).map_err(|e| WalletError::TransparentBuild(e.to_string()))?;
+        let secret = spending
+            .transparent()
+            .derive_secret_key(TransparentKeyScope::from(id.scope()), id.address_index())
+            .map_err(|e| WalletError::TransparentBuild(e.to_string()))?;
         Ok(secret.to_secret_bytes())
     }
 
@@ -385,16 +533,25 @@ mod tests {
                 birthday: 1,
                 wallet_settings: crate::wallet::WalletSettings::default(),
             },
-        ).expect("the known seed constructs a Catecash wallet");
-        let address = wallet.transparent_addresses().values().next()
+        )
+        .expect("the known seed constructs a Catecash wallet");
+        let address = wallet
+            .transparent_addresses()
+            .values()
+            .next()
             .expect("the seed wallet has one transparent address");
         let secret = secp256k1::SecretKey::from_secret_bytes(
-            wallet.catecash_swap_key(address).expect("the address belongs to the wallet"),
-        ).expect("the derived key is a valid secp256k1 key");
+            wallet
+                .catecash_swap_key(address)
+                .expect("the address belongs to the wallet"),
+        )
+        .expect("the derived key is a valid secp256k1 key");
         let public = secp256k1::PublicKey::from_secret_key(&secret);
         let decoded = crate::wallet::keys::transparent_address_from_encoded(
-            zcash_protocol::consensus::NetworkType::CatecashMainnet, address,
-        ).expect("the wallet address is valid");
+            zcash_protocol::consensus::NetworkType::CatecashMainnet,
+            address,
+        )
+        .expect("the wallet address is valid");
         assert_eq!(decoded, TransparentAddress::from_pubkey(&public));
         assert!(wallet.catecash_swap_key("invalid address").is_err());
     }
@@ -471,6 +628,18 @@ mod tests {
     fn preserves_the_payload_bytes() {
         let data = OpReturnData::new(PAYLOAD.to_vec()).unwrap();
         assert_eq!(data.as_bytes(), PAYLOAD);
+    }
+
+    #[test]
+    fn token_transfer_payload_matches_the_mined_devnet_record() {
+        let recipient =
+            <[u8; 20]>::try_from(hex::decode("ff6ae4df120aecacc210375d3ec17bbd4e364884").unwrap())
+                .unwrap();
+        let payload = token_transfer_payload("ctest", "100", "2", recipient).unwrap();
+        assert_eq!(
+            hex::encode(payload.as_bytes()),
+            "4341543201036374657374000000000000000000000000000000000000640000000000000002ff6ae4df120aecacc210375d3ec17bbd4e364884",
+        );
     }
 
     /// An arbitrary external transparent (P2PKH) recipient address.
