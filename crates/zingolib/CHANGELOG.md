@@ -8,11 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `LightClient::server_connection` copies the current server URI and indexer
+  for requests that must run without holding the client lock.
 - Devnet CATE-20 transfers can be signed from a wallet-owned transparent
   address, with the token record in an OP_RETURN and the CATE remainder
   returned to that address.
 - `LightWallet::catecash_swap_key` derives the signing key for a wallet-owned
   Mainnet transparent address for the mobile swap binding.
+- Repeated `LightClient::sync` calls return the running-session result before
+  waiting for the wallet lock held by a scan batch.
 - The local Catecash mainnet candidate has a distinct wallet chain identity,
   branch ID, genesis check, wallet file tag, and storage name. It has no
   a named indexer for candidate-network use while the parameters remain provisional.
@@ -96,6 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   5,000 now raises the marginal fee to its report, at most to 20,000.
 
 ### Changed
+- `LightClient::info` borrows the client while it copies the server connection
+  and requests server diagnostics from that copy.
 - **Breaking:** the pepper-sync type `WalletTransaction` is renamed to
   `TransactionRecord`, and every zingolib signature that named it names
   `TransactionRecord` now, the `LightWallet::wallet_transactions` field

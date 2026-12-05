@@ -573,13 +573,23 @@ macro_rules! wallet_report {
     };
 }
 
-wallet_access!(
-    with_wallet,
-    report_wallet,
-    with_initialized_lightclient_read,
-    read,
-    &
-);
+fn with_wallet<T>(
+    operation: impl FnOnce(&wallet::LightWallet) -> T + UnwindSafe,
+) -> Result<T, ZingolibError> {
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let guard = RT.block_on(wallet.read());
+        Ok(operation(&guard))
+    }))
+}
+
+fn report_wallet<State: Report>(
+    state: impl FnOnce(&wallet::LightWallet) -> State + UnwindSafe,
+) -> Result<String, ZingolibError> {
+    with_wallet(state)?.report()
+}
 wallet_access!(
     with_wallet_mut,
     report_wallet_mut,
@@ -2330,7 +2340,12 @@ fn attach_pending_indexer() {
 fn run_sync() -> Result<String, ZingolibError> {
     attach_pending_indexer();
     with_initialized_lightclient(|lightclient| {
-        if lightclient.sync_mode() == SyncMode::Paused {
+        if matches!(
+            lightclient.sync_mode(),
+            SyncMode::Running | SyncMode::Shutdown
+        ) {
+            Ok("Sync task already running.".to_string())
+        } else if lightclient.sync_mode() == SyncMode::Paused {
             // resume_sync can race: sync_mode() was Paused a moment ago but the
             // task may have advanced before we got here. Return the error typed
             // instead of `expect` — panicking would poison LIGHTCLIENT.
@@ -2405,22 +2420,26 @@ pub fn sync_caught_up() -> Result<String, ZingolibError> {
 /// otherwise contend for on every app poll.
 #[uniffi::export]
 fn status_sync() -> Result<String, ZingolibError> {
-    with_initialized_lightclient_read(|lightclient| {
-        if let Some(published) = lightclient.latest_sync_status() {
-            return Ok(
-                json::JsonValue::from(sync_progress::SyncProgress::from(published)).pretty(2),
-            );
-        }
+    let (published, wallet) = with_initialized_lightclient_read(|lightclient| {
+        Ok((
+            lightclient.latest_sync_status(),
+            std::sync::Arc::clone(lightclient.wallet()),
+        ))
+    })?;
+    if let Some(published) = published {
+        return Ok(json::JsonValue::from(sync_progress::SyncProgress::from(published)).pretty(2));
+    }
+    with_panic_guard(panic::AssertUnwindSafe(|| {
         RT.block_on(async {
-            let wallet = lightclient.wallet().read().await;
-            match pepper_sync::sync_status(&*wallet).await {
+            let guard = wallet.read().await;
+            match pepper_sync::sync_status(&*guard).await {
                 Ok(status) => {
                     Ok(json::JsonValue::from(sync_progress::SyncProgress::from(status)).pretty(2))
                 }
                 Err(e) => Err(ZingolibError::sync(&e)),
             }
         })
-    })
+    }))
 }
 
 #[uniffi::export]
@@ -2437,21 +2456,19 @@ pub fn run_rescan() -> Result<String, ZingolibError> {
 
 #[uniffi::export]
 pub fn info_server() -> Result<String, ZingolibError> {
-    with_initialized_lightclient(|lightclient| {
-        RT.block_on(async move {
-            let info = lightclient.info().await.map_err(ffi_error)?;
-            // Read from the WALLET's chain rather than the server's, so it
-            // agrees with `chain_name_short` and stays right when the two
-            // disagree.
-            let ironwood_activation = ironwood_activation_height(lightclient.chain_type());
-            let mut val = json::JsonValue::from(info);
-            val["ironwood_activation_height"] = match ironwood_activation {
-                Some(height) => height.into(),
-                None => json::JsonValue::Null,
-            };
-            Ok(val.pretty(2))
-        })
-    })
+    let (uri, mut indexer, chain) = with_initialized_lightclient_read(|lightclient| {
+        let (uri, indexer) = lightclient.server_connection().map_err(ffi_error)?;
+        Ok((uri, indexer, lightclient.chain_type()))
+    })?;
+    let info = RT
+        .block_on(indexer.get_lightd_info(lightclient::DEFAULT_REQUEST_TIMEOUT))
+        .map_err(|error| ffi_error(error.into()))?;
+    let mut val = json::JsonValue::from(data::ServerInfo::from_lightd_info(info, uri));
+    val["ironwood_activation_height"] = match ironwood_activation_height(chain) {
+        Some(height) => height.into(),
+        None => json::JsonValue::Null,
+    };
+    Ok(val.pretty(2))
 }
 
 /// Ironwood (NU6.3) activation height for `chain`, straight from zingolib's
@@ -2997,20 +3014,27 @@ pub fn get_messages(address: String) -> Result<String, ZingolibError> {
 
 #[uniffi::export]
 pub fn get_balance() -> Result<String, ZingolibError> {
-    with_initialized_lightclient_read(|lightclient| {
-        RT.block_on(async move {
-            if matches!(
-                lightclient.chain_type(),
-                ChainType::CatecashDevnet | ChainType::CatecashTestnet | ChainType::CatecashMainnet
-            ) {
-                return lightclient
-                    .wallet()
+    let catecash_wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(matches!(
+            lightclient.chain_type(),
+            ChainType::CatecashDevnet | ChainType::CatecashTestnet | ChainType::CatecashMainnet
+        )
+        .then(|| std::sync::Arc::clone(lightclient.wallet())))
+    })?;
+    if let Some(wallet) = catecash_wallet {
+        return with_panic_guard(panic::AssertUnwindSafe(|| {
+            RT.block_on(async move {
+                wallet
                     .read()
                     .await
                     .catecash_balance_json(AccountId::ZERO)
                     .map(|balance| balance.pretty(2))
-                    .map_err(|error| ZingolibError::read(&error));
-            }
+                    .map_err(|error| ZingolibError::read(&error))
+            })
+        }));
+    }
+    with_initialized_lightclient_read(|lightclient| {
+        RT.block_on(async move {
             match lightclient.account_balance(AccountId::ZERO).await {
                 Ok(bal) => Ok(json::JsonValue::from(bal).pretty(2)),
                 Err(e) => Err(ZingolibError::read(&e)),
@@ -3140,22 +3164,30 @@ wallet_report!(pub fn remove_transaction(txid: String) => report_wallet_mut_with
 /// long as the server is down or the user stays offline.
 #[uniffi::export]
 pub fn get_spendable_balance_with_address(address: String) -> Result<String, ZingolibError> {
-    with_initialized_lightclient_read(|lightclient| {
-        let address = address_from_str(&address).map_err(in_context(
-            ZingolibError::InvalidInput,
-            "unknown address format",
-        ))?;
-        RT.block_on(async move {
-            let bal = match lightclient.max_send_value(address, AccountId::ZERO).await {
-                Ok(bal) => bal,
-                Err(ProposeSendError::Proposal(
-                    zcash_client_backend::data_api::error::Error::ScanRequired,
-                )) => Zatoshis::ZERO,
-                Err(e) => return Err(ffi_error(SendError::from(e).into())),
-            };
-            Ok(object! { "spendable_balance" => bal.into_u64() }.pretty(2))
-        })
-    })
+    let address = address_from_str(&address).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "unknown address format",
+    ))?;
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let proposal = RT.block_on(async move {
+            wallet
+                .write()
+                .await
+                .create_send_all_proposal(address, None, AccountId::ZERO)
+        });
+        let balance = match proposal {
+            Ok(proposal) => proposal_recipient_amount(&proposal),
+            Err(ProposeSendError::Proposal(
+                zcash_client_backend::data_api::error::Error::InsufficientFunds { .. }
+                | zcash_client_backend::data_api::error::Error::ScanRequired,
+            )) => Zatoshis::ZERO,
+            Err(error) => return Err(ffi_error(SendError::from(error).into())),
+        };
+        Ok(object! { "spendable_balance" => balance.into_u64() }.pretty(2))
+    }))
 }
 
 #[uniffi::export]
@@ -3750,9 +3782,18 @@ pub fn send(send_json: String) -> Result<String, ZingolibError> {
 #[uniffi::export]
 pub fn preview_send(send_json: String) -> Result<String, ZingolibError> {
     let request = send_request_from_json(&send_json)?;
-    with_initialized_lightclient_read(|lightclient| {
-        send_answer(RT.block_on(lightclient.preview_send(request, AccountId::ZERO)))
-    })
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let proposal = RT.block_on(async move {
+            wallet
+                .write()
+                .await
+                .create_send_proposal(request, AccountId::ZERO)
+        });
+        send_answer(proposal)
+    }))
 }
 
 /// Proposes a transfer of the whole shielded spendable balance to
@@ -3780,9 +3821,18 @@ pub fn send_all(address: String, memo: String) -> Result<String, ZingolibError> 
 #[uniffi::export]
 pub fn preview_send_all(address: String, memo: String) -> Result<String, ZingolibError> {
     let (address, memo) = send_all_request(address, memo)?;
-    with_initialized_lightclient_read(|lightclient| {
-        send_all_answer(RT.block_on(lightclient.preview_send_all(address, memo, AccountId::ZERO)))
-    })
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let proposal = RT.block_on(async move {
+            wallet
+                .write()
+                .await
+                .create_send_all_proposal(address, memo, AccountId::ZERO)
+        });
+        send_all_answer(proposal)
+    }))
 }
 
 /// The value the send-all recipient receives. A send to a TEX address travels
@@ -3818,9 +3868,14 @@ pub fn shield() -> Result<String, ZingolibError> {
 /// `shield`'s answer, without storing a proposal or pausing sync.
 #[uniffi::export]
 pub fn preview_shield() -> Result<String, ZingolibError> {
-    with_initialized_lightclient_read(|lightclient| {
-        shield_answer(RT.block_on(lightclient.preview_shield(AccountId::ZERO)))
-    })
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let proposal = RT
+            .block_on(async move { wallet.write().await.create_shield_proposal(AccountId::ZERO) });
+        shield_answer(proposal)
+    }))
 }
 
 /// - Builds and transmits the stored proposal's transactions.

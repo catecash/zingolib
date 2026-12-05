@@ -67,7 +67,7 @@ pub fn payment_pool(chain: &ChainType, chain_height: BlockHeight) -> ShieldedPoo
 
 impl LightWallet {
     /// Creates a proposal from a transaction request.
-    pub(crate) fn create_send_proposal(
+    pub fn create_send_proposal(
         &mut self,
         request: TransactionRequest,
         account_id: zip32::AccountId,
@@ -128,7 +128,7 @@ impl LightWallet {
     /// out again, up to [`SEND_ALL_PROPOSAL_ATTEMPTS`] times.
     ///
     /// If the amount never balances, the send-max proposal is returned.
-    pub(crate) fn create_send_all_proposal(
+    pub fn create_send_all_proposal(
         &mut self,
         address: ZcashAddress,
         memo: Option<MemoBytes>,
@@ -208,7 +208,7 @@ impl LightWallet {
     /// In other words, shield does not take a user-specified amount
     /// to shield, rather it consumes all transparent value in the wallet that
     /// can be consumed without costing more in zip317 fees than is being transferred.
-    pub(crate) fn create_shield_proposal(
+    pub fn create_shield_proposal(
         &mut self,
         account_id: zip32::AccountId,
     ) -> Result<crate::data::proposal::ProportionalFeeShieldProposal, ProposeShieldError> {

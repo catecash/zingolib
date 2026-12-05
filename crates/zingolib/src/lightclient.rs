@@ -739,15 +739,18 @@ impl LightClient {
         self.network.indexer().ok_or(LightClientError::Offline)
     }
 
-    /// Returns the connected server's diagnostics as typed data.
-    ///
-    /// Failure travels on the error channel. The data channel carries a
-    /// [`ServerInfo`]. No caller ever inspects a returned value's content
-    /// to learn whether the call succeeded (zingolabs/zingolib#2446).
-    pub async fn info(&mut self) -> Result<ServerInfo, LightClientError> {
-        let (uri, indexer) = self.network.connected().ok_or(LightClientError::Offline)?;
-        let uri = uri.clone();
-        let mut indexer = indexer.clone();
+    pub fn server_connection(
+        &self,
+    ) -> Result<(http::Uri, zl_netutils::GrpcIndexer), LightClientError> {
+        self.network
+            .connected()
+            .map(|(uri, indexer)| (uri.clone(), indexer.clone()))
+            .ok_or(LightClientError::Offline)
+    }
+
+    /// - Requests diagnostics from the connected server.
+    pub async fn info(&self) -> Result<ServerInfo, LightClientError> {
+        let (uri, mut indexer) = self.server_connection()?;
         let info = indexer.get_lightd_info(DEFAULT_REQUEST_TIMEOUT).await?;
         Ok(ServerInfo::from_lightd_info(info, uri))
     }

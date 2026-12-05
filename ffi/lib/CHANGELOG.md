@@ -96,6 +96,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   three proposing calls now say so.
 
 ### Changed
+- `info_server` releases the client lock before requesting server diagnostics,
+  so a slow indexer response leaves wallet balance and sync reads available.
+- Wallet reads and the Catecash balance report release the client lock before
+  waiting for sync to release the wallet lock, so status reads continue during
+  a long scan batch.
+- Send fee previews, MAX sizing, shield previews, and the sync-status fallback
+  release the client lock before waiting for the wallet. A slow scan batch
+  cannot queue every diagnostic read behind a pending client writer.
+- Repeated `run_sync` polls return the running-session result before acquiring
+  the wallet lock, keeping the client lock free for balance and status reads.
 - **Breaking:** the package is `zingolib-ffi`, renamed from `zingo`, and its
   proxy feature is `zingolib-nym-proxy-ffi`, renamed from `zingo-nym-proxy-ffi`.
   The `[lib]` table pins the library name `zingo`, so the built libraries

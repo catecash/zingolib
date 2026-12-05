@@ -33,6 +33,11 @@ impl LightClient {
     /// `sync_handle` field.
     // TODO: add realtime sync updates to zingolib-cli when it can handle printing during user input
     pub async fn sync(&mut self) -> Result<(), LightClientError> {
+        if self.sync_mode() != SyncMode::NotRunning {
+            return Err(LightClientError::SyncModeError(
+                SyncModeError::SyncAlreadyRunning,
+            ));
+        }
         let sync_config = self
             .wallet()
             .read()
@@ -446,11 +451,13 @@ impl Drop for SyncPauseGuard {
 #[cfg(test)]
 mod tests {
     use futures::FutureExt as _;
+    use pepper_sync::error::SyncModeError;
     use pepper_sync::wallet::SyncMode;
     use zcash_protocol::consensus::H0;
 
     use super::atomic;
     use crate::data::PollReport;
+    use crate::lightclient::error::LightClientError;
     use crate::lightclient::{LightClient, SyncResult};
     use crate::testutils::synthetic_wallet::SyntheticWalletBuilder;
 
@@ -464,6 +471,19 @@ mod tests {
             .sync_mode
             .store(mode as u8, atomic::Ordering::Release);
         client
+    }
+
+    #[tokio::test]
+    async fn repeated_sync_returns_without_waiting_for_the_wallet() {
+        let mut client = offline_client(SyncMode::Running).await;
+        let wallet = std::sync::Arc::clone(client.wallet());
+        let _wallet_guard = wallet.write().await;
+        assert!(matches!(
+            client.sync().now_or_never(),
+            Some(Err(LightClientError::SyncModeError(
+                SyncModeError::SyncAlreadyRunning
+            )))
+        ));
     }
 
     #[tokio::test]
