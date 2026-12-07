@@ -1648,6 +1648,18 @@ mod tests {
             .expect("the buyer funding is recorded")
             .transparent_coins_mut()[0]
             .set_spending_transaction(None);
+        let buyer_funding_record = wallet
+            .wallet_transactions
+            .remove(&buyer_funding_txid)
+            .expect("the buyer funding is recorded");
+        assert!(
+            wallet
+                .build_dex_fill(&encoded_buyer, &accepted, &offer)
+                .is_err()
+        );
+        wallet
+            .wallet_transactions
+            .insert(buyer_funding_txid, buyer_funding_record);
         let wrong_block = DexIntentAcceptance {
             scanned_hash: "00".repeat(32),
             ..accepted.clone()
