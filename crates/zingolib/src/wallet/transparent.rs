@@ -727,6 +727,18 @@ impl LightWallet {
         }
         catecash_standing_sale_writer::verify_intent_offer(offer)
             .map_err(WalletError::TransparentBuild)?;
+        let seller_public = secp256k1::PublicKey::from_slice(&offer.seller[0].pubkey)
+            .map_err(|_| WalletError::TransparentBuild("invalid seller public key".into()))?;
+        let TransparentAddress::PublicKeyHash(seller_hash) =
+            TransparentAddress::from_pubkey(&seller_public)
+        else {
+            unreachable!()
+        };
+        if hex::encode(seller_hash) != accepted.seller {
+            return Err(WalletError::TransparentBuild(
+                "offer seller differs from accepted intent".into(),
+            ));
+        }
         let display_txid: [u8; 32] = hex::decode(accepted.txid.to_string())
             .map_err(|e| WalletError::TransparentBuild(format!("intent txid encoding: {e}")))?
             .try_into()
@@ -737,6 +749,14 @@ impl LightWallet {
             ));
         }
         let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
+        let TransparentAddress::PublicKeyHash(buyer_hash) = source else {
+            unreachable!()
+        };
+        if buyer_hash == seller_hash {
+            return Err(WalletError::TransparentBuild(
+                "buyer and seller are the same account".into(),
+            ));
+        }
         let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
             WalletError::TransparentBuild("buyer source address is outside this wallet".into())
         })?;
@@ -1542,6 +1562,13 @@ mod tests {
         let submission = serde_json::to_value(&fill).expect("the DEX request serializes");
         assert_eq!(submission["buyer"]["vout"], expected_buyer.vout);
         assert_eq!(submission["rawHex"], fill.raw_hex);
+        if let Ok(path) = std::env::var("CATE20_COMPLETED_FILL_FIXTURE") {
+            std::fs::write(
+                path,
+                serde_json::to_string(&fill).expect("the fill serializes"),
+            )
+            .expect("the interop fill fixture is written");
+        }
         let raw_fill = hex::decode(&fill.raw_hex).expect("the signed fill is hex encoded");
         catecash_standing_sale_writer::verify_intent_fill(&offer, &fill.buyer, &raw_fill)
             .expect("the buyer signature binds the payment and fill");
@@ -1587,6 +1614,21 @@ mod tests {
         assert!(
             wallet
                 .build_dex_fill(&encoded_buyer, &accepted, &wrong_signature)
+                .is_err()
+        );
+        let wrong_seller = DexIntentAcceptance {
+            seller: "00".repeat(20),
+            ..accepted.clone()
+        };
+        assert!(
+            wallet
+                .build_dex_fill(&encoded_buyer, &wrong_seller, &offer)
+                .is_err()
+        );
+        assert!(wallet.build_dex_fill(&external, &accepted, &offer).is_err());
+        assert!(
+            wallet
+                .build_dex_fill(&encoded_address, &accepted, &offer)
                 .is_err()
         );
         wallet

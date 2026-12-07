@@ -84,7 +84,9 @@ preview_shield() -> Result<String, ZingolibError>
 send_swap_deposit(vault_address: String, amount: u64, memo_hex: String) -> Result<String, ZingolibError>
 send_cate20_transfer(source: String, ticker: String, amount: String, nonce: String, recipient: String) -> Result<String, ZingolibError>
 send_cate20_deploy(source: String, ticker: String) -> Result<String, ZingolibError>
+cate20_dex_build_intent(source: String, ticker: String, amount: String, nonce: String, price_catemoto: String, expiry_height: u32, anchor_catemoto: String) -> Result<String, ZingolibError>
 cate20_dex_sign_offer(source: String, ready_intent_json: String) -> Result<String, ZingolibError>
+cate20_dex_complete_fill(source: String, ready_intent_json: String, signed_offer_json: String) -> Result<String, ZingolibError>
 catecash_swap_public_key(address: String) -> Result<String, ZingolibError>
 catecash_swap_prepare(address: String, request: String) -> Result<String, ZingolibError>
 catecash_swap_claim(address: String, request: String) -> Result<String, ZingolibError>

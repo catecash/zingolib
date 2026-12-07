@@ -4082,9 +4082,66 @@ pub fn cate20_dex_sign_offer(
     ))
 }
 
+fn accepted_dex_buyer_offer(
+    ready_intent_json: &str,
+    signed_offer_json: &str,
+) -> Result<
+    (
+        wallet::transparent::DexIntentAcceptance,
+        wallet::transparent::SignedIntentOffer,
+    ),
+    ZingolibError,
+> {
+    let accepted = accepted_dex_intent(ready_intent_json)?;
+    let offer: wallet::transparent::SignedIntentOffer = serde_json::from_str(signed_offer_json)
+        .map_err(in_context(
+            ZingolibError::InvalidInput,
+            "invalid signed DEX offer",
+        ))?;
+    let txid: [u8; 32] = hex::decode(accepted.txid.to_string())
+        .map_err(in_context(ZingolibError::InvalidInput, "invalid intent ID"))?
+        .try_into()
+        .map_err(|_| ZingolibError::InvalidInput("invalid intent ID".into()))?;
+    let expiry = u32::from_be_bytes(
+        accepted.record[47..51]
+            .try_into()
+            .map_err(|_| ZingolibError::InvalidInput("invalid intent expiry".into()))?,
+    );
+    if offer.intent_txid != txid
+        || offer.intent_record != accepted.record
+        || offer.expiry_height != expiry
+    {
+        return Err(ZingolibError::InvalidInput(
+            "signed offer differs from accepted intent".into(),
+        ));
+    }
+    Ok((accepted, offer))
+}
+
+#[uniffi::export]
+pub fn cate20_dex_complete_fill(
+    source: String,
+    ready_intent_json: String,
+    signed_offer_json: String,
+) -> Result<String, ZingolibError> {
+    let (accepted, offer) = accepted_dex_buyer_offer(&ready_intent_json, &signed_offer_json)?;
+    let fill = with_initialized_lightclient_read(|lightclient| {
+        RT.block_on(async {
+            lightclient
+                .complete_dex_fill(&source, &accepted, &offer)
+                .await
+                .map_err(ffi_error)
+        })
+    })?;
+    serde_json::to_string(&fill).map_err(in_context(
+        ZingolibError::Wallet,
+        "cannot encode completed DEX fill",
+    ))
+}
+
 #[cfg(test)]
 mod cate20_dex_contract_tests {
-    use super::accepted_dex_intent;
+    use super::{accepted_dex_buyer_offer, accepted_dex_intent};
 
     #[test]
     fn only_an_accepted_relay_response_reaches_signing() {
@@ -4129,6 +4186,82 @@ mod cate20_dex_contract_tests {
             changed[field] = bad;
             assert!(accepted_dex_intent(&changed.to_string()).is_err());
         }
+    }
+
+    #[test]
+    fn buyer_request_binds_the_signed_offer_to_the_accepted_intent() {
+        let txid = "ab".repeat(32);
+        let default_ready = serde_json::json!({
+            "network": "devnet",
+            "id": format!("{txid}:1"),
+            "txid": txid,
+            "anchorVout": 1,
+            "seller": "cd".repeat(20),
+            "ticker": "CAT",
+            "amount": "1",
+            "priceCatemoto": "3000",
+            "nonce": "2",
+            "expiryHeight": 100,
+            "acceptedHeight": 51,
+            "scannedHeight": 60,
+            "scannedHash": "ef".repeat(32),
+            "tip": 60,
+            "confirmations": 10,
+            "intentActivationHeight": 1,
+            "status": "accepted",
+        });
+        let ready = std::env::var("CATE20_READY_INTENT_FIXTURE")
+            .ok()
+            .map(|path| std::fs::read_to_string(path).expect("the DEX readiness fixture exists"))
+            .unwrap_or_else(|| default_ready.to_string());
+        let accepted = accepted_dex_intent(&ready).expect("the readiness response parses");
+        let coin = serde_json::json!({
+            "txid": vec![0u8; 32],
+            "vout": 0,
+            "value_zat": 2000,
+            "pubkey": vec![2u8; 33],
+            "script_sig": vec![1u8],
+        });
+        let default_offer = serde_json::json!({
+            "seller": [coin.clone(), coin],
+            "intent_txid": hex::decode(accepted.txid.to_string()).expect("the txid is hex"),
+            "intent_record": accepted.record,
+            "fill_record": vec![0u8; 43],
+            "payout_zat": 7000,
+            "expiry_height": 100,
+        });
+        let offer = std::env::var("CATE20_SIGNED_OFFER_FIXTURE")
+            .ok()
+            .map(|path| std::fs::read_to_string(path).expect("the wallet offer fixture exists"))
+            .unwrap_or_else(|| default_offer.to_string());
+        let (parsed, signed) = accepted_dex_buyer_offer(&ready, &offer)
+            .expect("the buyer accepts the signed offer from the accepted intent");
+        assert_eq!(signed.intent_record, parsed.record);
+        let mut changed: serde_json::Value =
+            serde_json::from_str(&offer).expect("the offer is JSON");
+        for field in ["intent_txid", "intent_record", "expiry_height"] {
+            let original = changed[field].clone();
+            changed[field] = match field {
+                "expiry_height" => serde_json::json!(101),
+                _ => {
+                    let mut bytes: Vec<u8> = serde_json::from_value(original.clone())
+                        .expect("the offer field is a byte array");
+                    bytes[0] ^= 1;
+                    serde_json::json!(bytes)
+                }
+            };
+            assert!(accepted_dex_buyer_offer(&ready, &changed.to_string()).is_err());
+            changed[field] = original;
+        }
+        assert!(accepted_dex_buyer_offer(&ready, "not JSON").is_err());
+        assert!(
+            super::cate20_dex_complete_fill("buyer".into(), ready.clone(), "not JSON".into())
+                .is_err()
+        );
+        let mut expired: serde_json::Value =
+            serde_json::from_str(&ready).expect("the response is JSON");
+        expired["status"] = serde_json::json!("expired");
+        assert!(accepted_dex_buyer_offer(&expired.to_string(), &offer).is_err());
     }
 }
 
