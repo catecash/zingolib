@@ -18,7 +18,7 @@
 #[derive(uniffi::Enum)] IndexerChoice = Offline | Default | Named { uri: String }
 #[derive(uniffi::Record)] IndexerConnection { indexer: IndexerChoice, chain_hint: String, sync: SyncSettings }
 #[derive(uniffi::Record)] SyncSettings { performance_level: String, min_confirmations: u32 }
-#[derive(uniffi::Error)] #[uniffi(flat_error)] ZingolibError = LightclientNotInitialized | LightclientLockPoisoned | Panic(String) | Save(String) | Init(String) | Sync(String) | Rescan(String) | Read(String) | Send(String) | Shield(String) | SendAfterDeshield(String) | InvalidInput(String) | Wallet(String) | Indexer(String) | Offline | SideChannelPoisoned | MigrationNotInProgress | MigrationAlreadyInProgress | MigrationConsentStale(String) | MigrationCadenceFixed(String) | MigrationSplit(String) | Migration(String) | Mixnet(String) | WalletChainMismatch(String)
+#[derive(uniffi::Error)] #[uniffi(flat_error)] ZingolibError = LightclientNotInitialized | LightclientLockPoisoned | Panic(String) | Save(String) | Init(String) | Sync(String) | Rescan(String) | Read(String) | Send(String) | Shield(String) | SendAfterDeshield(String) | InvalidInput(String) | Wallet(String) | Indexer(String) | Offline | SideChannelPoisoned | MigrationNotInProgress | MigrationAlreadyInProgress | MigrationConsentStale(String) | MigrationCadenceFixed(String) | MigrationSplit(String) | Migration(String) | Mixnet(String) | WalletChainMismatch(String) | DexInvalidTerms | DexStaleChain | DexIntentMissing | DexIntentExpired | DexSpentInput | DexInvalidSignature | DexInsufficientFunds
 init_logging() -> Result<String, ZingolibError>
 init_new(connection: IndexerConnection, birthday: u32) -> Result<String, ZingolibError>
 init_from_seed(seed: String, birthday: u32, connection: IndexerConnection) -> Result<String, ZingolibError>
@@ -84,7 +84,10 @@ preview_shield() -> Result<String, ZingolibError>
 send_swap_deposit(vault_address: String, amount: u64, memo_hex: String) -> Result<String, ZingolibError>
 send_cate20_transfer(source: String, ticker: String, amount: String, nonce: String, recipient: String) -> Result<String, ZingolibError>
 send_cate20_deploy(source: String, ticker: String) -> Result<String, ZingolibError>
+cate20_dex_build_intent(source: String, ticker: String, amount: String, nonce: String, price_catemoto: String, expiry_height: u32, anchor_catemoto: String) -> Result<String, ZingolibError>
 cate20_dex_sign_offer(source: String, ready_intent_json: String) -> Result<String, ZingolibError>
+cate20_dex_complete_fill(source: String, ready_intent_json: String, signed_offer_json: String) -> Result<String, ZingolibError>
+cate20_dex_complete_fill_with_fee(source: String, ready_intent_json: String, signed_offer_json: String, fee_catemoto: u64) -> Result<String, ZingolibError>
 catecash_swap_public_key(address: String) -> Result<String, ZingolibError>
 catecash_swap_prepare(address: String, request: String) -> Result<String, ZingolibError>
 catecash_swap_claim(address: String, request: String) -> Result<String, ZingolibError>

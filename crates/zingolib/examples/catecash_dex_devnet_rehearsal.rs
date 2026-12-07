@@ -1,4 +1,9 @@
 //! One-time funded Devnet rehearsal with the standard test wallet copy.
+//! Set DEX_DEVNET_INTENT_TXID and DEX_DEVNET_SIGN_ONLY=1 to resume an
+//! accepted, unsigned offer and stop before any buyer fill.
+//! Set DEX_DEVNET_SPEND_OPEN_OFFER=1 with an open DEX_DEVNET_INTENT_TXID to
+//! spend the seller's smallest eligible coin to the independent buyer for a
+//! Devnet spent-input rejection rehearsal.
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -205,6 +210,31 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let resumed = std::env::var("DEX_DEVNET_INTENT_TXID").ok();
+    let sign_only = std::env::var("DEX_DEVNET_SIGN_ONLY").as_deref() == Ok("1");
+    let spend_open_offer = std::env::var("DEX_DEVNET_SPEND_OPEN_OFFER").as_deref() == Ok("1");
+    if spend_open_offer {
+        let id = resumed
+            .as_deref()
+            .ok_or("DEX_DEVNET_INTENT_TXID is required")?;
+        let row = request(&format!("/dex/offers/{id}"), None)?;
+        if row["status"] != "open" {
+            return Err("offer is not open for spent-input rehearsal".into());
+        }
+        let (buyer, buyer_address) = independent_buyer(&mut client, true).await?;
+        let buyer_pubkey = buyer
+            .wallet()
+            .read()
+            .await
+            .dex_public_key(&buyer_address)
+            .map_err(|error| error.to_string())?;
+        let spend_txid = client
+            .send_dex_buyer_funding(SELLER, &buyer_pubkey, 1_000, 3_000)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        client.flush().await.map_err(|error| error.to_string())?;
+        println!("Seller self-spend for offer {id}: {spend_txid}");
+        return Ok(());
+    }
     let independent = std::env::var("DEX_DEVNET_INDEPENDENT_BUYER").as_deref() == Ok("1");
     let (mut buyer_client, buyer_address) = if independent {
         let (buyer, address) = independent_buyer(&mut client, resumed.is_some()).await?;
@@ -212,6 +242,12 @@ async fn run() -> Result<(), String> {
     } else {
         (None, BUYER.to_owned())
     };
+    if std::env::var("DEX_DEVNET_FUND_ONLY").as_deref() == Ok("1") {
+        if !independent {
+            return Err("DEX_DEVNET_INDEPENDENT_BUYER=1 is required for fund-only".into());
+        }
+        return Ok(());
+    }
     let txid = if let Some(txid) = &resumed {
         txid.clone()
     } else {
@@ -243,9 +279,14 @@ async fn run() -> Result<(), String> {
         height(&intent, "confirmations")?,
     )
     .map_err(|error| error.to_string())?;
-    let offer = if resumed.is_some() {
+    let existing = if resumed.is_some() {
         let row = request(&format!("/dex/offers/{txid}"), None)?;
-        serde_json::from_value(row["offer"].clone()).map_err(|error| error.to_string())?
+        row.get("offer").filter(|value| !value.is_null()).cloned()
+    } else {
+        None
+    };
+    let offer = if let Some(existing) = existing {
+        serde_json::from_value(existing).map_err(|error| error.to_string())?
     } else {
         request(&format!("/dex/intents/{txid}/list"), Some(&json!({})))?;
         let offer = client
@@ -258,6 +299,10 @@ async fn run() -> Result<(), String> {
         println!("Rust wallet signed offer: {txid}");
         offer
     };
+    if sign_only {
+        println!("Rust wallet listed accepted offer: {txid}");
+        return Ok(());
+    }
     let buyer = if let Some(buyer) = buyer_client.as_mut() {
         buyer
             .sync_to_tip_and_await()
