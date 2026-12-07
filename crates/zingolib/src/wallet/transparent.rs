@@ -27,8 +27,8 @@ use zcash_transparent::builder::TransparentSigningSet;
 use zcash_transparent::bundle::{OutPoint, TxOut};
 use zcash_transparent::keys::TransparentKeyScope;
 
-pub use catecash_standing_sale_writer::SignedIntentOffer;
-use catecash_standing_sale_writer::{Coin as DexCoin, build_intent};
+use catecash_standing_sale_writer::build_intent;
+pub use catecash_standing_sale_writer::{Coin as DexCoin, SignedIntentOffer};
 use pepper_sync::keys::transparent::TransparentAddressId;
 use pepper_sync::wallet::KeyIdInterface;
 use pepper_sync::wallet::OutputInterface;
@@ -47,6 +47,13 @@ pub struct DexIntentAcceptance {
     pub scanned_hash: String,
     pub confirmations: u32,
     pub record: Vec<u8>,
+}
+
+#[derive(serde::Serialize)]
+pub struct DexCompletedFill {
+    pub buyer: DexCoin,
+    #[serde(rename = "rawHex")]
+    pub raw_hex: String,
 }
 
 impl DexIntentAcceptance {
@@ -612,7 +619,7 @@ impl LightWallet {
         encoded_source: &str,
         accepted: &DexIntentAcceptance,
         offer: &SignedIntentOffer,
-    ) -> Result<Vec<u8>, WalletError> {
+    ) -> Result<DexCompletedFill, WalletError> {
         if self.chain_type != crate::config::ChainType::CatecashDevnet {
             return Err(WalletError::TransparentBuild(
                 "DEX fill requires Catecash Devnet".into(),
@@ -680,7 +687,10 @@ impl LightWallet {
                 .map_err(WalletError::TransparentBuild)?;
         catecash_standing_sale_writer::verify_intent_fill(offer, &buyer, &raw)
             .map_err(WalletError::TransparentBuild)?;
-        Ok(raw)
+        Ok(DexCompletedFill {
+            buyer,
+            raw_hex: hex::encode(raw),
+        })
     }
 
     fn dex_fill_fee(
@@ -1349,7 +1359,14 @@ mod tests {
         let fill = wallet
             .build_dex_fill(&encoded_buyer, &accepted, &offer)
             .expect("the buyer signs the verified offer");
-        catecash_standing_sale_writer::verify_intent_fill(&offer, &expected_buyer, &fill)
+        assert_eq!(fill.buyer.txid, expected_buyer.txid);
+        assert_eq!(fill.buyer.vout, expected_buyer.vout);
+        assert_eq!(fill.buyer.value_zat, expected_buyer.value_zat);
+        let submission = serde_json::to_value(&fill).expect("the DEX request serializes");
+        assert_eq!(submission["buyer"]["vout"], expected_buyer.vout);
+        assert_eq!(submission["rawHex"], fill.raw_hex);
+        let raw_fill = hex::decode(&fill.raw_hex).expect("the signed fill is hex encoded");
+        catecash_standing_sale_writer::verify_intent_fill(&offer, &fill.buyer, &raw_fill)
             .expect("the buyer signature binds the payment and fill");
         let mut wrong_payment = offer.clone();
         wrong_payment.payout_zat += 1;
@@ -1371,7 +1388,11 @@ mod tests {
             .expect("the buyer funding is recorded")
             .transparent_coins_mut()[0]
             .set_spending_transaction(Some(TxId::from_bytes([0x77; 32])));
-        assert!(wallet.build_dex_fill(&encoded_buyer, &accepted, &offer).is_err());
+        assert!(
+            wallet
+                .build_dex_fill(&encoded_buyer, &accepted, &offer)
+                .is_err()
+        );
         wallet
             .wallet_transactions
             .get_mut(&buyer_funding_txid)

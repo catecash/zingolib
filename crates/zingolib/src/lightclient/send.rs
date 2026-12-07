@@ -62,7 +62,7 @@ use crate::lightclient::{DEFAULT_REQUEST_TIMEOUT, LightClient};
 use crate::wallet::LightWallet;
 use crate::wallet::error::WalletError;
 use crate::wallet::output::OutputRef;
-use crate::wallet::transparent::DexIntentAcceptance;
+use crate::wallet::transparent::{DexCompletedFill, DexIntentAcceptance};
 use zl_netutils::TransparentIndexer as _;
 use zl_netutils::lightwallet_protocol::GetAddressUtxosArg;
 
@@ -916,7 +916,7 @@ impl LightClient {
         source: &str,
         accepted: &DexIntentAcceptance,
         offer: &catecash_standing_sale_writer::SignedIntentOffer,
-    ) -> Result<Vec<u8>, LightClientError> {
+    ) -> Result<DexCompletedFill, LightClientError> {
         let (_, indexer) = self.network.connected().ok_or(LightClientError::Offline)?;
         let mut indexer = indexer.clone();
         let seller_public = secp256k1::PublicKey::from_slice(&offer.seller[0].pubkey)
