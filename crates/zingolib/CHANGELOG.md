@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Catecash Devnet wallet methods fund independent buyers, build CATS v2 intents,
+- Catecash Devnet wallet methods fund independent buyers, build CATS v2 intents
+  as signed raw transactions for DEX submission or wallet-recorded sends,
   partially sign accepted offers, and produce buyer fill submissions with
   wallet-owned transparent keys.
 - Devnet CATE-20 standard deployments use uppercase ASCII tickers, eight fixed decimals, and assign 42 billion displayed tokens to the creator.

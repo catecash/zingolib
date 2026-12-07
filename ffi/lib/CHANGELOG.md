@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `cate20_dex_build_intent` returns a wallet-signed Devnet intent transaction for DEX submission.
 - `cate20_dex_sign_offer` validates an accepted Devnet intent response and signs the seller offer with wallet-owned keys.
 - `send_cate20_deploy` signs and broadcasts a Devnet standard token creation from its uppercase ticker.
 - `send_cate20_transfer` signs and broadcasts a Devnet CATE-20 transfer

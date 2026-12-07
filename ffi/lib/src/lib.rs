@@ -3969,6 +3969,48 @@ pub fn send_cate20_deploy(source: String, ticker: String) -> Result<String, Zing
     })
 }
 
+#[uniffi::export]
+pub fn cate20_dex_build_intent(
+    source: String,
+    ticker: String,
+    amount: String,
+    nonce: String,
+    price_catemoto: String,
+    expiry_height: u32,
+    anchor_catemoto: String,
+) -> Result<String, ZingolibError> {
+    if !anchor_catemoto
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+        || !anchor_catemoto.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ZingolibError::InvalidInput("invalid anchor amount".into()));
+    }
+    let anchor = anchor_catemoto.parse::<u64>().map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid anchor amount",
+    ))?;
+    with_initialized_lightclient_read(|lightclient| {
+        RT.block_on(async {
+            lightclient
+                .wallet()
+                .read()
+                .await
+                .build_dex_intent_raw(
+                    &source,
+                    &ticker,
+                    &amount,
+                    &nonce,
+                    &price_catemoto,
+                    expiry_height,
+                    anchor,
+                )
+                .map_err(|error| ZingolibError::Wallet(error.to_string()))
+        })
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadyDexIntent {

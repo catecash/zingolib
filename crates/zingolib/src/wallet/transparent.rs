@@ -471,6 +471,50 @@ impl LightWallet {
         expiry_height: u32,
         anchor_zat: u64,
     ) -> Result<TxId, WalletError> {
+        let (raw, target_height) = self.dex_intent_raw(
+            encoded_source,
+            ticker,
+            amount,
+            nonce,
+            price_catemoto,
+            expiry_height,
+            anchor_zat,
+        )?;
+        self.record_transparent_transaction(&raw, target_height)
+    }
+
+    pub fn build_dex_intent_raw(
+        &self,
+        encoded_source: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        price_catemoto: &str,
+        expiry_height: u32,
+        anchor_zat: u64,
+    ) -> Result<String, WalletError> {
+        let (raw, _) = self.dex_intent_raw(
+            encoded_source,
+            ticker,
+            amount,
+            nonce,
+            price_catemoto,
+            expiry_height,
+            anchor_zat,
+        )?;
+        Ok(hex::encode(raw))
+    }
+
+    fn dex_intent_raw(
+        &self,
+        encoded_source: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        price_catemoto: &str,
+        expiry_height: u32,
+        anchor_zat: u64,
+    ) -> Result<(Vec<u8>, BlockHeight), WalletError> {
         if self.chain_type != crate::config::ChainType::CatecashDevnet {
             return Err(WalletError::TransparentBuild(
                 "DEX intent requires Catecash Devnet".into(),
@@ -538,7 +582,7 @@ impl LightWallet {
             fee_zat,
         )
         .map_err(WalletError::TransparentBuild)?;
-        self.record_transparent_transaction(&raw, target_height)
+        Ok((raw, target_height))
     }
 
     fn verify_dex_acceptance(
@@ -1237,9 +1281,30 @@ mod tests {
                 outgoing_ironwood_notes: Vec::new(),
             }),
         );
+        assert!(
+            wallet
+                .build_dex_intent_raw("outside-wallet", "CAT", "1", "2", "3000", 100, 2_000)
+                .is_err()
+        );
+        assert!(
+            wallet
+                .build_dex_intent_raw(&encoded_address, "CAT", "1", "2", "3000", 100, 300_000)
+                .is_err()
+        );
+        let raw_intent = wallet
+            .build_dex_intent_raw(&encoded_address, "CAT", "1", "2", "3000", 100, 2_000)
+            .expect("the confirmed fixture coin funds this intent");
+        let raw_transaction = Transaction::read(
+            hex::decode(raw_intent)
+                .expect("the wallet returns hex encoded transaction bytes")
+                .as_slice(),
+            BranchId::Catecash,
+        )
+        .expect("the wallet returns a valid Catecash transaction");
         let txid = wallet
             .build_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 100, 2_000)
             .expect("the wallet builds a signed intent");
+        assert_eq!(raw_transaction.txid(), txid);
         let bundle = wallet
             .wallet_transactions
             .get(&txid)
