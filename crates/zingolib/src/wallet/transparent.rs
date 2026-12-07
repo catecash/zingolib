@@ -379,6 +379,88 @@ fn token_transfer_payload(
 }
 
 impl LightWallet {
+    fn dex_secret_key(
+        &self,
+        address_id: TransparentAddressId,
+    ) -> Result<secp256k1::SecretKey, WalletError> {
+        let spending = self.unified_spending_key(address_id.account_id())?;
+        let derived = spending
+            .transparent()
+            .derive_secret_key(
+                TransparentKeyScope::from(address_id.scope()),
+                address_id.address_index(),
+            )
+            .map_err(|error| {
+                WalletError::TransparentBuild(format!("transparent key derivation: {error}"))
+            })?;
+        secp256k1::SecretKey::from_secret_bytes(derived.to_secret_bytes()).map_err(|error| {
+            WalletError::TransparentBuild(format!("transparent key conversion: {error}"))
+        })
+    }
+
+    pub fn dex_public_key(&self, encoded_source: &str) -> Result<Vec<u8>, WalletError> {
+        if self.chain_type != crate::config::ChainType::CatecashDevnet {
+            return Err(WalletError::TransparentBuild(
+                "DEX public key requires Catecash Devnet".into(),
+            ));
+        }
+        let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
+        let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
+            WalletError::TransparentBuild("DEX address is outside this wallet".into())
+        })?;
+        Ok(
+            secp256k1::PublicKey::from_secret_key(&self.dex_secret_key(address_id)?)
+                .serialize()
+                .to_vec(),
+        )
+    }
+
+    pub fn build_dex_buyer_funding(
+        &mut self,
+        encoded_source: &str,
+        buyer_pubkey: &[u8],
+        buyer_zat: u64,
+        fee_zat: u64,
+    ) -> Result<TxId, WalletError> {
+        if self.chain_type != crate::config::ChainType::CatecashDevnet {
+            return Err(WalletError::TransparentBuild(
+                "DEX buyer funding requires Catecash Devnet".into(),
+            ));
+        }
+        let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
+        let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
+            WalletError::TransparentBuild("funding source is outside this wallet".into())
+        })?;
+        let target_height = self
+            .get_migration_heights()?
+            .ok_or(WalletError::NoSyncData)?
+            .0;
+        let minimum = buyer_zat
+            .checked_add(fee_zat)
+            .and_then(|value| value.checked_add(1_000))
+            .ok_or_else(|| WalletError::TransparentBuild("buyer funding overflow".into()))?;
+        let coin = self
+            .spendable_transparent_coins(target_height, false, false)
+            .into_iter()
+            .filter(|coin| coin.address() == encoded_source && coin.value() >= minimum)
+            .min_by_key(|coin| coin.value())
+            .ok_or_else(|| {
+                WalletError::TransparentBuild("confirmed seller funding unavailable".into())
+            })?;
+        let secret = self.dex_secret_key(address_id)?;
+        let pubkey = secp256k1::PublicKey::from_secret_key(&secret).serialize();
+        let raw = catecash_standing_sale_writer::fund_buyer(
+            dex_coin(coin, &pubkey),
+            &secret,
+            buyer_pubkey,
+            buyer_zat,
+            fee_zat,
+            u32::from(target_height),
+        )
+        .map_err(WalletError::TransparentBuild)?;
+        self.record_transparent_transaction(&raw, target_height)
+    }
+
     pub fn build_dex_intent(
         &mut self,
         encoded_source: &str,
@@ -444,20 +526,7 @@ impl LightWallet {
                     "a confirmed CATE output is needed for the intent".into(),
                 )
             })?;
-        let spending = self.unified_spending_key(address_id.account_id())?;
-        let secret = spending
-            .transparent()
-            .derive_secret_key(
-                TransparentKeyScope::from(address_id.scope()),
-                address_id.address_index(),
-            )
-            .map_err(|e| {
-                WalletError::TransparentBuild(format!("transparent key derivation: {e}"))
-            })?;
-        let secret =
-            secp256k1::SecretKey::from_secret_bytes(secret.to_secret_bytes()).map_err(|e| {
-                WalletError::TransparentBuild(format!("transparent key conversion: {e}"))
-            })?;
+        let secret = self.dex_secret_key(address_id)?;
         let pubkey = secp256k1::PublicKey::from_secret_key(&secret);
         let source_coin = dex_coin(coin, &pubkey.serialize());
         let raw = build_intent(
@@ -583,20 +652,7 @@ impl LightWallet {
             .ok_or_else(|| {
                 WalletError::TransparentBuild("second seller input is unavailable".into())
             })?;
-        let spending = self.unified_spending_key(address_id.account_id())?;
-        let secret = spending
-            .transparent()
-            .derive_secret_key(
-                TransparentKeyScope::from(address_id.scope()),
-                address_id.address_index(),
-            )
-            .map_err(|e| {
-                WalletError::TransparentBuild(format!("transparent key derivation: {e}"))
-            })?;
-        let secret =
-            secp256k1::SecretKey::from_secret_bytes(secret.to_secret_bytes()).map_err(|e| {
-                WalletError::TransparentBuild(format!("transparent key conversion: {e}"))
-            })?;
+        let secret = self.dex_secret_key(address_id)?;
         let pubkey = secp256k1::PublicKey::from_secret_key(&secret).serialize();
         let display_txid: [u8; 32] = hex::decode(accepted.txid.to_string())
             .map_err(|e| WalletError::TransparentBuild(format!("intent txid encoding: {e}")))?
@@ -666,20 +722,7 @@ impl LightWallet {
             .ok_or_else(|| {
                 WalletError::TransparentBuild("confirmed buyer funding is unavailable".into())
             })?;
-        let spending = self.unified_spending_key(address_id.account_id())?;
-        let secret = spending
-            .transparent()
-            .derive_secret_key(
-                TransparentKeyScope::from(address_id.scope()),
-                address_id.address_index(),
-            )
-            .map_err(|e| {
-                WalletError::TransparentBuild(format!("transparent key derivation: {e}"))
-            })?;
-        let secret =
-            secp256k1::SecretKey::from_secret_bytes(secret.to_secret_bytes()).map_err(|e| {
-                WalletError::TransparentBuild(format!("transparent key conversion: {e}"))
-            })?;
+        let secret = self.dex_secret_key(address_id)?;
         let pubkey = secp256k1::PublicKey::from_secret_key(&secret).serialize();
         let buyer = dex_coin(coin, &pubkey);
         let raw =
@@ -1368,6 +1411,36 @@ mod tests {
         let raw_fill = hex::decode(&fill.raw_hex).expect("the signed fill is hex encoded");
         catecash_standing_sale_writer::verify_intent_fill(&offer, &fill.buyer, &raw_fill)
             .expect("the buyer signature binds the payment and fill");
+        let competing_buyer = DexCoin {
+            txid: [0x66; 32],
+            ..expected_buyer.clone()
+        };
+        let competing_raw = catecash_standing_sale_writer::buyer_fill_intent(
+            &offer,
+            competing_buyer.clone(),
+            &buyer_secret,
+            5_000,
+        )
+        .expect("another buyer can sign a competing fill");
+        catecash_standing_sale_writer::verify_intent_fill(&offer, &competing_buyer, &competing_raw)
+            .expect("the competing fill is valid on its own");
+        let first_transaction = Transaction::read(raw_fill.as_slice(), BranchId::Catecash)
+            .expect("the first fill parses");
+        let competing_transaction = Transaction::read(competing_raw.as_slice(), BranchId::Catecash)
+            .expect("the competing fill parses");
+        assert_ne!(first_transaction.txid(), competing_transaction.txid());
+        assert_eq!(
+            first_transaction
+                .transparent_bundle()
+                .expect("the first fill is transparent")
+                .vin[0]
+                .prevout(),
+            competing_transaction
+                .transparent_bundle()
+                .expect("the competing fill is transparent")
+                .vin[0]
+                .prevout()
+        );
         let mut wrong_payment = offer.clone();
         wrong_payment.payout_zat += 1;
         assert!(

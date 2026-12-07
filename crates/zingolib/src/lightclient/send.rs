@@ -911,6 +911,19 @@ impl LightClient {
         .await
     }
 
+    pub async fn send_dex_buyer_funding(
+        &mut self,
+        source: &str,
+        buyer_pubkey: &[u8],
+        buyer_zat: u64,
+        fee_zat: u64,
+    ) -> Result<TxId, LightClientError> {
+        self.send_token_record(|wallet| {
+            wallet.build_dex_buyer_funding(source, buyer_pubkey, buyer_zat, fee_zat)
+        })
+        .await
+    }
+
     pub async fn complete_dex_fill(
         &self,
         source: &str,
