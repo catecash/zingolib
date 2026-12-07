@@ -4150,11 +4150,35 @@ pub fn cate20_dex_complete_fill(
     ready_intent_json: String,
     signed_offer_json: String,
 ) -> Result<String, ZingolibError> {
+    cate20_dex_complete_fill_with_fee_option(source, ready_intent_json, signed_offer_json, None)
+}
+
+#[uniffi::export]
+pub fn cate20_dex_complete_fill_with_fee(
+    source: String,
+    ready_intent_json: String,
+    signed_offer_json: String,
+    fee_catemoto: u64,
+) -> Result<String, ZingolibError> {
+    cate20_dex_complete_fill_with_fee_option(
+        source,
+        ready_intent_json,
+        signed_offer_json,
+        Some(fee_catemoto),
+    )
+}
+
+fn cate20_dex_complete_fill_with_fee_option(
+    source: String,
+    ready_intent_json: String,
+    signed_offer_json: String,
+    fee_override: Option<u64>,
+) -> Result<String, ZingolibError> {
     let (accepted, offer) = accepted_dex_buyer_offer(&ready_intent_json, &signed_offer_json)?;
     let fill = with_initialized_lightclient_read(|lightclient| {
         RT.block_on(async {
             lightclient
-                .complete_dex_fill(&source, &accepted, &offer)
+                .complete_dex_fill_with_fee(&source, &accepted, &offer, fee_override)
                 .await
                 .map_err(ffi_error)
         })
@@ -4334,6 +4358,15 @@ mod cate20_dex_contract_tests {
         assert!(
             super::cate20_dex_complete_fill("buyer".into(), ready.clone(), "not JSON".into())
                 .is_err()
+        );
+        assert!(
+            super::cate20_dex_complete_fill_with_fee(
+                "buyer".into(),
+                ready.clone(),
+                "not JSON".into(),
+                10_000
+            )
+            .is_err()
         );
         let mut expired: serde_json::Value =
             serde_json::from_str(&ready).expect("the response is JSON");

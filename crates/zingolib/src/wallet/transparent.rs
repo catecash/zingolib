@@ -702,6 +702,16 @@ impl LightWallet {
         accepted: &DexIntentAcceptance,
         offer: &SignedIntentOffer,
     ) -> Result<DexCompletedFill, WalletError> {
+        self.build_dex_fill_with_fee(encoded_source, accepted, offer, None)
+    }
+
+    pub fn build_dex_fill_with_fee(
+        &self,
+        encoded_source: &str,
+        accepted: &DexIntentAcceptance,
+        offer: &SignedIntentOffer,
+        fee_override: Option<u64>,
+    ) -> Result<DexCompletedFill, WalletError> {
         if self.chain_type != crate::config::ChainType::CatecashDevnet {
             return Err(WalletError::TransparentBuild(
                 "DEX fill requires Catecash Devnet".into(),
@@ -747,9 +757,14 @@ impl LightWallet {
             .checked_sub(offer.seller[0].value_zat)
             .and_then(|amount| amount.checked_sub(offer.seller[1].value_zat))
             .ok_or(DexSigningError::InvalidTerms)?;
-        let fee = self
+        let automatic_fee = self
             .dex_fill_fee(&source, &offer.fill_record, target_height)?
             .into_u64();
+        let fee = match fee_override {
+            Some(fee) if fee < automatic_fee => return Err(DexSigningError::InvalidTerms.into()),
+            Some(fee) => fee,
+            None => automatic_fee,
+        };
         let minimum = price
             .checked_add(fee)
             .ok_or_else(|| WalletError::TransparentBuild("buyer funding amount overflow".into()))?;
@@ -1530,6 +1545,14 @@ mod tests {
         let fill = wallet
             .build_dex_fill(&encoded_buyer, &accepted, &offer)
             .expect("the buyer signs the verified offer");
+        assert!(matches!(
+            wallet.build_dex_fill_with_fee(&encoded_buyer, &accepted, &offer, Some(1)),
+            Err(WalletError::Dex(DexSigningError::InvalidTerms))
+        ));
+        let custom_fee_fill = wallet
+            .build_dex_fill_with_fee(&encoded_buyer, &accepted, &offer, Some(10_000))
+            .expect("the buyer signs with a custom fee");
+        assert_ne!(custom_fee_fill.raw_hex, fill.raw_hex);
         assert_eq!(fill.buyer.txid, expected_buyer.txid);
         assert_eq!(fill.buyer.vout, expected_buyer.vout);
         assert_eq!(fill.buyer.value_zat, expected_buyer.value_zat);

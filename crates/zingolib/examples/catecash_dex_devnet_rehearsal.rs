@@ -212,6 +212,12 @@ async fn run() -> Result<(), String> {
     } else {
         (None, BUYER.to_owned())
     };
+    if std::env::var("DEX_DEVNET_FUND_ONLY").as_deref() == Ok("1") {
+        if !independent {
+            return Err("DEX_DEVNET_INDEPENDENT_BUYER=1 is required for fund-only".into());
+        }
+        return Ok(());
+    }
     let txid = if let Some(txid) = &resumed {
         txid.clone()
     } else {

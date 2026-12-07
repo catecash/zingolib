@@ -924,6 +924,17 @@ impl LightClient {
         accepted: &DexIntentAcceptance,
         offer: &catecash_standing_sale_writer::SignedIntentOffer,
     ) -> Result<DexCompletedFill, LightClientError> {
+        self.complete_dex_fill_with_fee(source, accepted, offer, None)
+            .await
+    }
+
+    pub async fn complete_dex_fill_with_fee(
+        &self,
+        source: &str,
+        accepted: &DexIntentAcceptance,
+        offer: &catecash_standing_sale_writer::SignedIntentOffer,
+        fee_override: Option<u64>,
+    ) -> Result<DexCompletedFill, LightClientError> {
         let (_, indexer) = self.network.connected().ok_or(LightClientError::Offline)?;
         let mut indexer = indexer.clone();
         let seller_public = secp256k1::PublicKey::from_slice(&offer.seller[0].pubkey)
@@ -963,7 +974,7 @@ impl LightClient {
         self.wallet()
             .read()
             .await
-            .build_dex_fill(source, accepted, offer)
+            .build_dex_fill_with_fee(source, accepted, offer, fee_override)
             .map_err(Into::into)
     }
 
