@@ -1,4 +1,6 @@
 //! One-time funded Devnet rehearsal with the standard test wallet copy.
+//! Set DEX_DEVNET_INTENT_TXID and DEX_DEVNET_SIGN_ONLY=1 to resume an
+//! accepted, unsigned offer and stop before any buyer fill.
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -205,6 +207,7 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let resumed = std::env::var("DEX_DEVNET_INTENT_TXID").ok();
+    let sign_only = std::env::var("DEX_DEVNET_SIGN_ONLY").as_deref() == Ok("1");
     let independent = std::env::var("DEX_DEVNET_INDEPENDENT_BUYER").as_deref() == Ok("1");
     let (mut buyer_client, buyer_address) = if independent {
         let (buyer, address) = independent_buyer(&mut client, resumed.is_some()).await?;
@@ -249,9 +252,14 @@ async fn run() -> Result<(), String> {
         height(&intent, "confirmations")?,
     )
     .map_err(|error| error.to_string())?;
-    let offer = if resumed.is_some() {
+    let existing = if resumed.is_some() {
         let row = request(&format!("/dex/offers/{txid}"), None)?;
-        serde_json::from_value(row["offer"].clone()).map_err(|error| error.to_string())?
+        row.get("offer").filter(|value| !value.is_null()).cloned()
+    } else {
+        None
+    };
+    let offer = if let Some(existing) = existing {
+        serde_json::from_value(existing).map_err(|error| error.to_string())?
     } else {
         request(&format!("/dex/intents/{txid}/list"), Some(&json!({})))?;
         let offer = client
@@ -264,6 +272,10 @@ async fn run() -> Result<(), String> {
         println!("Rust wallet signed offer: {txid}");
         offer
     };
+    if sign_only {
+        println!("Rust wallet listed accepted offer: {txid}");
+        return Ok(());
+    }
     let buyer = if let Some(buyer) = buyer_client.as_mut() {
         buyer
             .sync_to_tip_and_await()
