@@ -6,7 +6,6 @@ use pepper_sync::wallet::{
 };
 use zcash_client_backend::data_api::WalletRead;
 use zcash_primitives::transaction::fees::zip317::MARGINAL_FEE;
-use zcash_protocol::consensus::COINBASE_MATURITY_BLOCKS;
 use zcash_protocol::{PoolType, value::Zatoshis};
 
 use crate::utils;
@@ -16,6 +15,12 @@ use super::{
     error::{BalanceError, KeyError},
     keys::unified::UnifiedKeyStore,
 };
+
+fn checked_sum_atomic(amounts: impl IntoIterator<Item = u128>) -> Result<u128, BalanceError> {
+    amounts.into_iter().try_fold(0u128, |sum, amount| {
+        sum.checked_add(amount).ok_or(BalanceError::Overflow)
+    })
+}
 
 /// Balance for a wallet account.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,19 +129,20 @@ impl std::fmt::Display for AccountBalance {
 
 impl From<AccountBalance> for json::JsonValue {
     fn from(value: AccountBalance) -> Self {
+        let amount = |balance: Option<Zatoshis>| balance.map(Zatoshis::into_u64);
         json::object! {
-            "confirmed_ironwood_balance" => value.confirmed_ironwood_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "unconfirmed_ironwood_balance" => value.unconfirmed_ironwood_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "total_ironwood_balance" => value.total_ironwood_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "confirmed_orchard_balance" => value.confirmed_orchard_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "unconfirmed_orchard_balance" => value.unconfirmed_orchard_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "total_orchard_balance" => value.total_orchard_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "confirmed_sapling_balance" => value.confirmed_sapling_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "unconfirmed_sapling_balance" => value.unconfirmed_sapling_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "total_sapling_balance" => value.total_sapling_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "confirmed_transparent_balance" => value.confirmed_transparent_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "unconfirmed_transparent_balance" => value.unconfirmed_transparent_balance.map(zcash_protocol::value::Zatoshis::into_u64),
-            "total_transparent_balance" => value.total_transparent_balance.map(zcash_protocol::value::Zatoshis::into_u64),
+            "confirmed_ironwood_balance" => amount(value.confirmed_ironwood_balance),
+            "unconfirmed_ironwood_balance" => amount(value.unconfirmed_ironwood_balance),
+            "total_ironwood_balance" => amount(value.total_ironwood_balance),
+            "confirmed_orchard_balance" => amount(value.confirmed_orchard_balance),
+            "unconfirmed_orchard_balance" => amount(value.unconfirmed_orchard_balance),
+            "total_orchard_balance" => amount(value.total_orchard_balance),
+            "confirmed_sapling_balance" => amount(value.confirmed_sapling_balance),
+            "unconfirmed_sapling_balance" => amount(value.unconfirmed_sapling_balance),
+            "total_sapling_balance" => amount(value.total_sapling_balance),
+            "confirmed_transparent_balance" => amount(value.confirmed_transparent_balance),
+            "unconfirmed_transparent_balance" => amount(value.unconfirmed_transparent_balance),
+            "total_transparent_balance" => amount(value.total_transparent_balance),
         }
     }
 }
@@ -157,13 +163,68 @@ fn format_zatoshis(zatoshis: Zatoshis) -> String {
 }
 
 impl LightWallet {
-    /// Checks if a transparent output has reached coinbase maturity.
-    ///
-    /// Returns `true` if the output can be included in balance calculations:
-    /// - For non-transparent outputs: always `true`
-    /// - For regular transparent outputs: always `true`
-    /// - For coinbase transparent outputs: `true` only at or beyond
-    ///   [`COINBASE_MATURITY_BLOCKS`] confirmations
+    /// Serializes Catecash account balances with checked 128-bit pool sums.
+    pub fn catecash_balance_json(
+        &self,
+        account_id: zip32::AccountId,
+    ) -> Result<json::JsonValue, BalanceError> {
+        let ironwood = self.wide_pool_balance::<IronwoodNote>(account_id)?;
+        let orchard = self.wide_pool_balance::<OrchardNote>(account_id)?;
+        let sapling = self.wide_pool_balance::<SaplingNote>(account_id)?;
+        let transparent = self.wide_pool_balance::<TransparentCoin>(account_id)?;
+        let amount = |balance: Option<u128>| balance.map(|atomic| atomic.to_string());
+        Ok(json::object! {
+            "confirmed_ironwood_balance" => amount(ironwood.0),
+            "unconfirmed_ironwood_balance" => amount(ironwood.1),
+            "total_ironwood_balance" => amount(ironwood.2),
+            "confirmed_orchard_balance" => amount(orchard.0),
+            "unconfirmed_orchard_balance" => amount(orchard.1),
+            "total_orchard_balance" => amount(orchard.2),
+            "confirmed_sapling_balance" => amount(sapling.0),
+            "unconfirmed_sapling_balance" => amount(sapling.1),
+            "total_sapling_balance" => amount(sapling.2),
+            "confirmed_transparent_balance" => amount(transparent.0),
+            "unconfirmed_transparent_balance" => amount(transparent.1),
+            "total_transparent_balance" => amount(transparent.2),
+        })
+    }
+
+    fn wide_pool_balance<Op: OutputInterface>(
+        &self,
+        account_id: zip32::AccountId,
+    ) -> Result<(Option<u128>, Option<u128>, Option<u128>), BalanceError> {
+        let confirmed = self.get_filtered_balance_wide::<Op, _>(
+            |output, transaction| {
+                Op::value(output) > MARGINAL_FEE.into_u64()
+                    && transaction.status().is_confirmed()
+                    && self.is_transparent_output_mature::<Op>(transaction)
+            },
+            account_id,
+        );
+        let unconfirmed = self.get_filtered_balance_wide::<Op, _>(
+            |output, transaction| {
+                Op::value(output) > MARGINAL_FEE.into_u64() && transaction.status().is_pending()
+            },
+            account_id,
+        );
+        match (confirmed, unconfirmed) {
+            (
+                Err(BalanceError::KeyError(KeyError::NoViewCapability)),
+                Err(BalanceError::KeyError(KeyError::NoViewCapability)),
+            ) => Ok((None, None, None)),
+            (Ok(confirmed), Ok(unconfirmed)) => Ok((
+                Some(confirmed),
+                Some(unconfirmed),
+                Some(
+                    confirmed
+                        .checked_add(unconfirmed)
+                        .ok_or(BalanceError::Overflow)?,
+                ),
+            )),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+    /// Checks a transparent coinbase output against the wallet chain's maturity rule.
     fn is_transparent_output_mature<Op: OutputInterface>(
         &self,
         transaction: &TransactionRecord,
@@ -195,7 +256,7 @@ impl LightWallet {
             }
 
             let confirmations = current_height_u32 - tx_height_u32;
-            confirmations >= COINBASE_MATURITY_BLOCKS
+            confirmations >= self.coinbase_maturity_blocks()
         } else {
             true
         }
@@ -300,6 +361,20 @@ impl LightWallet {
         Op: OutputInterface,
         F: Fn(&Op, &TransactionRecord) -> bool,
     {
+        let balance = self.get_filtered_balance_wide::<Op, F>(filter_function, account_id)?;
+        let narrow = u64::try_from(balance).map_err(|_| BalanceError::Overflow)?;
+        Ok(utils::conversion::zatoshis_from_u64(narrow)?)
+    }
+
+    fn get_filtered_balance_wide<Op, F>(
+        &self,
+        filter_function: F,
+        account_id: zip32::AccountId,
+    ) -> Result<u128, BalanceError>
+    where
+        Op: OutputInterface,
+        F: Fn(&Op, &TransactionRecord) -> bool,
+    {
         let pending_spends = pepper_sync::pending_spends(&self.wallet_transactions);
         match &self
             .unified_key_store
@@ -334,11 +409,11 @@ impl LightWallet {
             UnifiedKeyStore::Empty => return Err(KeyError::NoViewCapability.into()),
         }
 
-        Ok(utils::conversion::zatoshis_from_u64(
-            self.wallet_transactions
-                .values()
-                .fold(0, |acc, transaction| {
-                    acc + Op::transaction_outputs(transaction)
+        self.wallet_transactions
+            .values()
+            .try_fold(0u128, |acc, transaction| {
+                let transaction_balance = checked_sum_atomic(
+                    Op::transaction_outputs(transaction)
                         .iter()
                         .filter(|&output| {
                             filter_function(output, transaction)
@@ -346,10 +421,11 @@ impl LightWallet {
                                 && !pending_spends.contains_key(&output.output_id())
                                 && output.key_id().account_id() == account_id
                         })
-                        .map(pepper_sync::wallet::OutputInterface::value)
-                        .sum::<u64>()
-                }),
-        )?)
+                        .map(|output| u128::from(Op::value(output))),
+                )?;
+                acc.checked_add(transaction_balance)
+                    .ok_or(BalanceError::Overflow)
+            })
     }
 
     /// Returns total balance of unspent notes in confirmed blocks for a given shielded pool and `account_id`.
@@ -474,17 +550,31 @@ impl LightWallet {
     where
         N: NoteInterface,
     {
+        let balance =
+            self.spendable_balance_wide::<N>(account_id, include_potentially_spent_notes)?;
+        let narrow = u64::try_from(balance).map_err(|_| BalanceError::Overflow)?;
+        Ok(utils::conversion::zatoshis_from_u64(narrow)?)
+    }
+
+    fn spendable_balance_wide<N>(
+        &self,
+        account_id: zip32::AccountId,
+        include_potentially_spent_notes: bool,
+    ) -> Result<u128, BalanceError>
+    where
+        N: NoteInterface,
+    {
         let Some(spend_evidence_floor) = self.spend_evidence_floor(false) else {
-            return Ok(Zatoshis::ZERO);
+            return Ok(0);
         };
         let Some((_, anchor_height)) = self
             .get_target_and_anchor_heights(self.wallet_settings.min_confirmations)
             .expect("infallible")
         else {
-            return Ok(Zatoshis::ZERO);
+            return Ok(0);
         };
 
-        let spendable_balance = self.get_filtered_balance::<N, _>(
+        self.get_filtered_balance_wide::<N, _>(
             |note, transaction: &TransactionRecord| {
                 N::value(note) > MARGINAL_FEE.into_u64()
                     && transaction.status().is_confirmed()
@@ -499,9 +589,7 @@ impl LightWallet {
                         ))
             },
             account_id,
-        )?;
-
-        Ok(spendable_balance)
+        )
     }
 
     /// Returns total spendable balance of all shielded pools of a given `account_id`.
@@ -518,36 +606,78 @@ impl LightWallet {
         account_id: zip32::AccountId,
         include_potentially_spent_notes: bool,
     ) -> Result<Zatoshis, BalanceError> {
-        let ironwood_balance = match self
-            .spendable_balance::<IronwoodNote>(account_id, include_potentially_spent_notes)
-        {
-            Ok(zats) => Ok(zats),
-            Err(BalanceError::KeyError(KeyError::NoViewCapability)) => Ok(Zatoshis::ZERO),
-            Err(e) => Err(e),
-        }?;
-        let orchard_balance = match self
-            .spendable_balance::<OrchardNote>(account_id, include_potentially_spent_notes)
-        {
-            Ok(zats) => Ok(zats),
-            Err(BalanceError::KeyError(KeyError::NoViewCapability)) => Ok(Zatoshis::ZERO),
-            Err(e) => Err(e),
-        }?;
-        let sapling_balance = match self
-            .spendable_balance::<SaplingNote>(account_id, include_potentially_spent_notes)
-        {
-            Ok(zats) => Ok(zats),
-            Err(BalanceError::KeyError(KeyError::NoViewCapability)) => Ok(Zatoshis::ZERO),
-            Err(e) => Err(e),
-        }?;
+        let balance =
+            self.shielded_spendable_balance_wide(account_id, include_potentially_spent_notes)?;
+        let narrow = u64::try_from(balance).map_err(|_| BalanceError::Overflow)?;
+        Ok(utils::conversion::zatoshis_from_u64(narrow)?)
+    }
 
-        (orchard_balance + sapling_balance)
-            .and_then(|balance| balance + ironwood_balance)
-            .ok_or(BalanceError::Overflow)
+    pub fn shielded_spendable_balance_wide(
+        &self,
+        account_id: zip32::AccountId,
+        include_potentially_spent_notes: bool,
+    ) -> Result<u128, BalanceError> {
+        let ironwood =
+            self.spendable_pool_wide::<IronwoodNote>(account_id, include_potentially_spent_notes)?;
+        let orchard =
+            self.spendable_pool_wide::<OrchardNote>(account_id, include_potentially_spent_notes)?;
+        let sapling =
+            self.spendable_pool_wide::<SaplingNote>(account_id, include_potentially_spent_notes)?;
+        checked_sum_atomic([ironwood, orchard, sapling])
+    }
+
+    fn spendable_pool_wide<N>(
+        &self,
+        account_id: zip32::AccountId,
+        include_potentially_spent_notes: bool,
+    ) -> Result<u128, BalanceError>
+    where
+        N: NoteInterface,
+    {
+        match self.spendable_balance_wide::<N>(account_id, include_potentially_spent_notes) {
+            Ok(balance) => Ok(balance),
+            Err(BalanceError::KeyError(KeyError::NoViewCapability)) => Ok(0),
+            Err(error) => Err(error),
+        }
     }
 }
 
 #[cfg(any(test, feature = "testutils"))]
 mod test {
+    #[cfg(test)]
+    use zcash_protocol::value::{COIN, MAX_MONEY};
+
+    #[cfg(test)]
+    use crate::testutils::synthetic_wallet::SyntheticWalletBuilder;
+
+    #[test]
+    fn spendable_balance_above_the_money_limit_has_a_wide_total() {
+        let note = MAX_MONEY / 2 + COIN;
+        let wallet = SyntheticWalletBuilder::new(zingo_test_vectors::seeds::HOSPITAL_MUSEUM_SEED)
+            .tip(20)
+            .ironwood_note(note)
+            .ironwood_note(note)
+            .build();
+
+        assert_eq!(
+            wallet
+                .shielded_spendable_balance_wide(zip32::AccountId::ZERO, false)
+                .expect("the synthetic wallet has scanned spendable notes"),
+            u128::from(note) * 2
+        );
+    }
+
+    #[test]
+    fn tests_that_catecash_aggregate_crosses_legacy_money_cap() {
+        let balance = super::checked_sum_atomic([2_100_000_000_000_000; 5]);
+        assert_eq!(balance.ok(), Some(10_500_000_000_000_000));
+    }
+
+    #[test]
+    fn tests_that_catecash_aggregate_rejects_u128_overflow() {
+        let balance = super::checked_sum_atomic([u128::MAX, 1]);
+        assert!(matches!(balance, Err(super::BalanceError::Overflow)));
+    }
 
     // FIXME: zingo2 rewrite as an integration test
     // #[tokio::test]

@@ -88,6 +88,80 @@ fn status_sync_answers_beside_a_held_read_guard() {
 }
 
 #[test]
+fn info_server_answers_beside_a_held_read_guard() {
+    let _serial = serialized();
+    init_offline_wallet();
+    let answer = outcome_under_held_read_lock(info_server);
+    assert!(matches!(answer, Err(ZingolibError::Offline)));
+}
+
+#[test]
+fn wallet_read_wait_releases_client_lock() {
+    let _serial = serialized();
+    init_offline_wallet();
+    let wallet =
+        with_initialized_lightclient_read(|client| Ok(std::sync::Arc::clone(client.wallet())))
+            .expect("the offline wallet is initialized");
+    let wallet_guard = RT.block_on(wallet.write());
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        get_spendable_balance_total()
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("the balance reader starts");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        LIGHTCLIENT.try_write().is_ok(),
+        "a wallet read waiting on sync releases the client lock"
+    );
+    drop(wallet_guard);
+    assert!(reader.join().expect("the balance reader returns").is_ok());
+}
+
+#[test]
+fn wallet_waiting_readers_release_client_lock() {
+    let _serial = serialized();
+    init_offline_wallet();
+    let wallet =
+        with_initialized_lightclient_read(|client| Ok(std::sync::Arc::clone(client.wallet())))
+            .expect("the offline wallet is initialized");
+    let address = get_developer_donation_address().expect("static address");
+    for endpoint in [
+        {
+            let address = address.clone();
+            Box::new(move || get_spendable_balance_with_address(address))
+                as Box<dyn FnOnce() -> Result<String, ZingolibError> + Send>
+        },
+        {
+            let address = address.clone();
+            Box::new(move || preview_send(format!(r#"[{{"address":"{address}","amount":50000}}]"#)))
+        },
+        Box::new(move || preview_send_all(address, String::new())),
+        Box::new(preview_shield),
+        Box::new(status_sync),
+    ] {
+        let wallet_guard = RT.block_on(wallet.write());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            endpoint()
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the preview starts");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            LIGHTCLIENT.try_write().is_ok(),
+            "a preview waiting for the wallet releases the client lock"
+        );
+        drop(wallet_guard);
+        let _ = reader.join().expect("the preview returns");
+    }
+}
+
+#[test]
 fn seed_answers_beside_a_held_read_guard() {
     let _serial = serialized();
     init_offline_wallet();

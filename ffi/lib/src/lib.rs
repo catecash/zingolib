@@ -11,6 +11,7 @@ use android_logger::{Config, FilterBuilder};
 #[cfg(target_os = "android")]
 use log::Level;
 
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::any::Any;
 use std::backtrace::Backtrace;
 use std::cell::RefCell;
@@ -39,7 +40,7 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::proposal::Proposal;
 use zcash_client_backend::zip321::TransactionRequest;
 use zcash_protocol::memo::MemoBytes;
-use zcash_protocol::value::Zatoshis;
+use zcash_protocol::value::{MAX_MONEY, Zatoshis};
 use zcash_protocol::{PoolType, ShieldedPool};
 use zcash_transparent::address::TransparentAddress;
 use zingolib::config;
@@ -70,6 +71,9 @@ use zingolib::wallet::migration::{
 use zingo_common_components::protocol::ActivationHeights;
 
 const INDEXER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CATECASH_DEVNET_CHAIN_NAME: &str = "catecash-devnet";
+const CATECASH_TESTNET_CHAIN_NAME: &str = "catecash-testnet";
+const CATECASH_MAINNET_CHAIN_NAME: &str = "catecash-mainnet";
 
 // Bounds the pending-URI redial in attach_pending_indexer.
 const PENDING_INDEXER_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -569,13 +573,23 @@ macro_rules! wallet_report {
     };
 }
 
-wallet_access!(
-    with_wallet,
-    report_wallet,
-    with_initialized_lightclient_read,
-    read,
-    &
-);
+fn with_wallet<T>(
+    operation: impl FnOnce(&wallet::LightWallet) -> T + UnwindSafe,
+) -> Result<T, ZingolibError> {
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let guard = RT.block_on(wallet.read());
+        Ok(operation(&guard))
+    }))
+}
+
+fn report_wallet<State: Report>(
+    state: impl FnOnce(&wallet::LightWallet) -> State + UnwindSafe,
+) -> Result<String, ZingolibError> {
+    with_wallet(state)?.report()
+}
 wallet_access!(
     with_wallet_mut,
     report_wallet_mut,
@@ -780,6 +794,9 @@ fn chain_type_from_hint(hint: &str) -> Result<ChainType, ZingolibError> {
         "main" => ChainType::Mainnet,
         "test" => ChainType::Testnet,
         "regtest" => ChainType::Regtest(ActivationHeights::default()),
+        CATECASH_DEVNET_CHAIN_NAME => ChainType::CatecashDevnet,
+        CATECASH_TESTNET_CHAIN_NAME => ChainType::CatecashTestnet,
+        CATECASH_MAINNET_CHAIN_NAME => ChainType::CatecashMainnet,
         hint => match hint.strip_prefix("regtest:") {
             // A regtest chain has no universal schedule: the node that was
             // launched is the only authority on its activation heights
@@ -999,6 +1016,9 @@ pub fn init_from_bytes(
                 "main".to_string(),
                 "test".to_string(),
                 "regtest".to_string(),
+                CATECASH_DEVNET_CHAIN_NAME.to_string(),
+                CATECASH_TESTNET_CHAIN_NAME.to_string(),
+                CATECASH_MAINNET_CHAIN_NAME.to_string(),
             ]
         } else {
             vec![connection.chain_hint.clone()]
@@ -1770,6 +1790,20 @@ mod parse_and_stub_error_channel_tests {
     }
 
     #[test]
+    fn mainnet_recipient_reports_catecash_mainnet_chain() {
+        use zcash_address::ToAddress as _;
+        let address = zcash_address::ZcashAddress::from_transparent_p2pkh(
+            NetworkType::CatecashMainnet,
+            [0x42; 20],
+        )
+        .to_string();
+        let parsed = parse_address(address).expect("recipient parses");
+        let report: serde_json::Value = serde_json::from_str(&parsed).expect("JSON report");
+        assert_eq!(report["status"], "success");
+        assert_eq!(report["chain_name"], CATECASH_MAINNET_CHAIN_NAME);
+    }
+
+    #[test]
     fn empty_ufvk_travels_on_the_error_channel() {
         let error = parse_ufvk(String::new())
             .expect_err("an empty viewkey must be typed, not prose in the data channel");
@@ -2306,7 +2340,12 @@ fn attach_pending_indexer() {
 fn run_sync() -> Result<String, ZingolibError> {
     attach_pending_indexer();
     with_initialized_lightclient(|lightclient| {
-        if lightclient.sync_mode() == SyncMode::Paused {
+        if matches!(
+            lightclient.sync_mode(),
+            SyncMode::Running | SyncMode::Shutdown
+        ) {
+            Ok("Sync task already running.".to_string())
+        } else if lightclient.sync_mode() == SyncMode::Paused {
             // resume_sync can race: sync_mode() was Paused a moment ago but the
             // task may have advanced before we got here. Return the error typed
             // instead of `expect` — panicking would poison LIGHTCLIENT.
@@ -2381,22 +2420,26 @@ pub fn sync_caught_up() -> Result<String, ZingolibError> {
 /// otherwise contend for on every app poll.
 #[uniffi::export]
 fn status_sync() -> Result<String, ZingolibError> {
-    with_initialized_lightclient_read(|lightclient| {
-        if let Some(published) = lightclient.latest_sync_status() {
-            return Ok(
-                json::JsonValue::from(sync_progress::SyncProgress::from(published)).pretty(2),
-            );
-        }
+    let (published, wallet) = with_initialized_lightclient_read(|lightclient| {
+        Ok((
+            lightclient.latest_sync_status(),
+            std::sync::Arc::clone(lightclient.wallet()),
+        ))
+    })?;
+    if let Some(published) = published {
+        return Ok(json::JsonValue::from(sync_progress::SyncProgress::from(published)).pretty(2));
+    }
+    with_panic_guard(panic::AssertUnwindSafe(|| {
         RT.block_on(async {
-            let wallet = lightclient.wallet().read().await;
-            match pepper_sync::sync_status(&*wallet).await {
+            let guard = wallet.read().await;
+            match pepper_sync::sync_status(&*guard).await {
                 Ok(status) => {
                     Ok(json::JsonValue::from(sync_progress::SyncProgress::from(status)).pretty(2))
                 }
                 Err(e) => Err(ZingolibError::sync(&e)),
             }
         })
-    })
+    }))
 }
 
 #[uniffi::export]
@@ -2413,21 +2456,19 @@ pub fn run_rescan() -> Result<String, ZingolibError> {
 
 #[uniffi::export]
 pub fn info_server() -> Result<String, ZingolibError> {
-    with_initialized_lightclient(|lightclient| {
-        RT.block_on(async move {
-            let info = lightclient.info().await.map_err(ffi_error)?;
-            // Read from the WALLET's chain rather than the server's, so it
-            // agrees with `chain_name_short` and stays right when the two
-            // disagree.
-            let ironwood_activation = ironwood_activation_height(lightclient.chain_type());
-            let mut val = json::JsonValue::from(info);
-            val["ironwood_activation_height"] = match ironwood_activation {
-                Some(height) => height.into(),
-                None => json::JsonValue::Null,
-            };
-            Ok(val.pretty(2))
-        })
-    })
+    let (uri, mut indexer, chain) = with_initialized_lightclient_read(|lightclient| {
+        let (uri, indexer) = lightclient.server_connection().map_err(ffi_error)?;
+        Ok((uri, indexer, lightclient.chain_type()))
+    })?;
+    let info = RT
+        .block_on(indexer.get_lightd_info(lightclient::DEFAULT_REQUEST_TIMEOUT))
+        .map_err(|error| ffi_error(error.into()))?;
+    let mut val = json::JsonValue::from(data::ServerInfo::from_lightd_info(info, uri));
+    val["ironwood_activation_height"] = match ironwood_activation_height(chain) {
+        Some(height) => height.into(),
+        None => json::JsonValue::Null,
+    };
+    Ok(val.pretty(2))
 }
 
 /// Ironwood (NU6.3) activation height for `chain`, straight from zingolib's
@@ -2443,13 +2484,16 @@ fn ironwood_activation_height(chain: ChainType) -> Option<u32> {
 }
 
 /// The loaded wallet's chain as the short token the JS layer uses
-/// (`ChainNameEnum`: "main" / "test" / "regtest"). Read straight from the
+/// (`ChainNameEnum`: "main" / "test" / "regtest" / "catecash-devnet"). Read straight from the
 /// wallet, so it is reliable even Offline (no server).
 fn chain_name_short(chain: ChainType) -> &'static str {
     match chain {
         ChainType::Mainnet => "main",
         ChainType::Testnet => "test",
         ChainType::Regtest(_) => "regtest",
+        ChainType::CatecashDevnet => CATECASH_DEVNET_CHAIN_NAME,
+        ChainType::CatecashTestnet => CATECASH_TESTNET_CHAIN_NAME,
+        ChainType::CatecashMainnet => CATECASH_MAINNET_CHAIN_NAME,
     }
 }
 
@@ -2562,17 +2606,12 @@ impl Report for ViewingKey {
 
 wallet_report!(pub fn get_ufvk() => report_wallet(ViewingKey::of));
 
-/// The chain a wallet file was written for: `main`, `test` or `regtest`.
+/// The chain a wallet file was written for.
 #[uniffi::export]
 pub fn read_wallet_chain(wallet_bytes: Vec<u8>) -> Result<String, ZingolibError> {
     let chain = zingolib::wallet::LightWallet::read_chain(&wallet_bytes)
         .map_err(chained(ZingolibError::Read))?;
-    Ok(match chain {
-        ChainType::Mainnet => "main",
-        ChainType::Testnet => "test",
-        ChainType::Regtest(_) => "regtest",
-    }
-    .to_string())
+    Ok(chain_name_short(chain).to_string())
 }
 
 /// Salvages seed phrase, birthday, and account count from the stable prefix
@@ -2592,6 +2631,9 @@ pub fn validate_wallet_bytes(wallet_bytes: Vec<u8>) -> Result<(), ZingolibError>
         ChainType::Mainnet,
         ChainType::Testnet,
         ChainType::Regtest(ActivationHeights::default()),
+        ChainType::CatecashDevnet,
+        ChainType::CatecashTestnet,
+        ChainType::CatecashMainnet,
     ];
     let mut deepest = (0usize, String::from("empty wallet bytes"));
     for chain in chains {
@@ -2706,6 +2748,26 @@ mod wallet_validation_tests {
         }
 
         validate_wallet_bytes(saved_wallet("test")).expect("the testnet wallet must validate");
+        let catecash_wallet = saved_wallet(CATECASH_DEVNET_CHAIN_NAME);
+        validate_wallet_bytes(catecash_wallet.clone()).expect("the Catecash wallet must validate");
+        assert_eq!(
+            read_wallet_chain(catecash_wallet).unwrap(),
+            CATECASH_DEVNET_CHAIN_NAME
+        );
+        let testnet_wallet = saved_wallet(CATECASH_TESTNET_CHAIN_NAME);
+        validate_wallet_bytes(testnet_wallet.clone())
+            .expect("the Catecash testnet wallet must validate");
+        assert_eq!(
+            read_wallet_chain(testnet_wallet).unwrap(),
+            CATECASH_TESTNET_CHAIN_NAME
+        );
+        let mainnet_wallet = saved_wallet(CATECASH_MAINNET_CHAIN_NAME);
+        validate_wallet_bytes(mainnet_wallet.clone())
+            .expect("the Catecash mainnet wallet must validate");
+        assert_eq!(
+            read_wallet_chain(mainnet_wallet).unwrap(),
+            CATECASH_MAINNET_CHAIN_NAME
+        );
     }
 
     #[test]
@@ -2807,16 +2869,15 @@ pub fn parse_address(address: String) -> Result<String, ZingolibError> {
                     ChainType::Mainnet,
                     ChainType::Testnet,
                     ChainType::Regtest(ActivationHeights::default()),
+                    ChainType::CatecashDevnet,
+                    ChainType::CatecashTestnet,
+                    ChainType::CatecashMainnet,
                 ]
                 .iter()
                 .find_map(|chain| Address::decode(chain, address).zip(Some(*chain)))
             }
             if let Some((recipient_address, chain_name)) = make_decoded_chain_pair(&address) {
-                let chain_name_string = match chain_name {
-                    ChainType::Mainnet => "main",
-                    ChainType::Testnet => "test",
-                    ChainType::Regtest(_) => "regtest",
-                };
+                let chain_name_string = chain_name_short(chain_name);
                 Ok(match recipient_address {
                     Address::Sapling(_) => object! {
                         "status" => "success",
@@ -2909,6 +2970,9 @@ pub fn parse_ufvk(ufvk: String) -> Result<String, ZingolibError> {
                                 NetworkType::Main => "main",
                                 NetworkType::Test => "test",
                                 NetworkType::Regtest => "regtest",
+                                NetworkType::CatecashDevnet => CATECASH_DEVNET_CHAIN_NAME,
+                                NetworkType::CatecashTestnet => CATECASH_TESTNET_CHAIN_NAME,
+                                NetworkType::CatecashMainnet => "catecash-mainnet",
                             },
                             "address_kind" => "ufvk",
                             "pools_available" => pools_available,
@@ -2950,6 +3014,25 @@ pub fn get_messages(address: String) -> Result<String, ZingolibError> {
 
 #[uniffi::export]
 pub fn get_balance() -> Result<String, ZingolibError> {
+    let catecash_wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(matches!(
+            lightclient.chain_type(),
+            ChainType::CatecashDevnet | ChainType::CatecashTestnet | ChainType::CatecashMainnet
+        )
+        .then(|| std::sync::Arc::clone(lightclient.wallet())))
+    })?;
+    if let Some(wallet) = catecash_wallet {
+        return with_panic_guard(panic::AssertUnwindSafe(|| {
+            RT.block_on(async move {
+                wallet
+                    .read()
+                    .await
+                    .catecash_balance_json(AccountId::ZERO)
+                    .map(|balance| balance.pretty(2))
+                    .map_err(|error| ZingolibError::read(&error))
+            })
+        }));
+    }
     with_initialized_lightclient_read(|lightclient| {
         RT.block_on(async move {
             match lightclient.account_balance(AccountId::ZERO).await {
@@ -3081,30 +3164,54 @@ wallet_report!(pub fn remove_transaction(txid: String) => report_wallet_mut_with
 /// long as the server is down or the user stays offline.
 #[uniffi::export]
 pub fn get_spendable_balance_with_address(address: String) -> Result<String, ZingolibError> {
-    with_initialized_lightclient_read(|lightclient| {
-        let address = address_from_str(&address).map_err(in_context(
-            ZingolibError::InvalidInput,
-            "unknown address format",
-        ))?;
-        RT.block_on(async move {
-            let bal = match lightclient.max_send_value(address, AccountId::ZERO).await {
-                Ok(bal) => bal,
-                Err(ProposeSendError::Proposal(
-                    zcash_client_backend::data_api::error::Error::ScanRequired,
-                )) => Zatoshis::ZERO,
-                Err(e) => return Err(ffi_error(SendError::from(e).into())),
-            };
-            Ok(object! { "spendable_balance" => bal.into_u64() }.pretty(2))
-        })
-    })
+    let address = address_from_str(&address).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "unknown address format",
+    ))?;
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let proposal = RT.block_on(async move {
+            wallet
+                .write()
+                .await
+                .create_send_all_proposal(address, None, AccountId::ZERO)
+        });
+        let balance = match proposal {
+            Ok(proposal) => proposal_recipient_amount(&proposal),
+            Err(ProposeSendError::Proposal(
+                zcash_client_backend::data_api::error::Error::InsufficientFunds { .. }
+                | zcash_client_backend::data_api::error::Error::ScanRequired,
+            )) => Zatoshis::ZERO,
+            Err(error) => return Err(ffi_error(SendError::from(error).into())),
+        };
+        Ok(object! { "spendable_balance" => balance.into_u64() }.pretty(2))
+    }))
 }
 
 #[uniffi::export]
 pub fn get_spendable_balance_total() -> Result<String, ZingolibError> {
-    let balance = with_wallet(|wallet| wallet.shielded_spendable_balance(AccountId::ZERO, false))?
-        .map_err(|e| ZingolibError::read(&e))?;
+    let balance = with_wallet(|wallet| {
+        if matches!(
+            wallet.chain_type(),
+            ChainType::CatecashDevnet | ChainType::CatecashTestnet | ChainType::CatecashMainnet
+        ) {
+            wallet
+                .shielded_spendable_balance_wide(AccountId::ZERO, false)
+                .map(|amount| amount.min(u128::from(MAX_MONEY)))
+                .and_then(|amount| {
+                    u64::try_from(amount).map_err(|_| wallet::error::BalanceError::Overflow)
+                })
+        } else {
+            wallet
+                .shielded_spendable_balance(AccountId::ZERO, false)
+                .map(Zatoshis::into_u64)
+        }
+    })?
+    .map_err(|error| ZingolibError::read(&error))?;
     Ok(object! {
-        "spendable_balance" => balance.into_u64(),
+        "spendable_balance" => balance,
     }
     .pretty(2))
 }
@@ -3675,9 +3782,18 @@ pub fn send(send_json: String) -> Result<String, ZingolibError> {
 #[uniffi::export]
 pub fn preview_send(send_json: String) -> Result<String, ZingolibError> {
     let request = send_request_from_json(&send_json)?;
-    with_initialized_lightclient_read(|lightclient| {
-        send_answer(RT.block_on(lightclient.preview_send(request, AccountId::ZERO)))
-    })
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let proposal = RT.block_on(async move {
+            wallet
+                .write()
+                .await
+                .create_send_proposal(request, AccountId::ZERO)
+        });
+        send_answer(proposal)
+    }))
 }
 
 /// Proposes a transfer of the whole shielded spendable balance to
@@ -3705,9 +3821,18 @@ pub fn send_all(address: String, memo: String) -> Result<String, ZingolibError> 
 #[uniffi::export]
 pub fn preview_send_all(address: String, memo: String) -> Result<String, ZingolibError> {
     let (address, memo) = send_all_request(address, memo)?;
-    with_initialized_lightclient_read(|lightclient| {
-        send_all_answer(RT.block_on(lightclient.preview_send_all(address, memo, AccountId::ZERO)))
-    })
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let proposal = RT.block_on(async move {
+            wallet
+                .write()
+                .await
+                .create_send_all_proposal(address, memo, AccountId::ZERO)
+        });
+        send_all_answer(proposal)
+    }))
 }
 
 /// The value the send-all recipient receives. A send to a TEX address travels
@@ -3743,9 +3868,14 @@ pub fn shield() -> Result<String, ZingolibError> {
 /// `shield`'s answer, without storing a proposal or pausing sync.
 #[uniffi::export]
 pub fn preview_shield() -> Result<String, ZingolibError> {
-    with_initialized_lightclient_read(|lightclient| {
-        shield_answer(RT.block_on(lightclient.preview_shield(AccountId::ZERO)))
-    })
+    let wallet = with_initialized_lightclient_read(|lightclient| {
+        Ok(std::sync::Arc::clone(lightclient.wallet()))
+    })?;
+    with_panic_guard(panic::AssertUnwindSafe(|| {
+        let proposal = RT
+            .block_on(async move { wallet.write().await.create_shield_proposal(AccountId::ZERO) });
+        shield_answer(proposal)
+    }))
 }
 
 /// - Builds and transmits the stored proposal's transactions.
@@ -3804,6 +3934,266 @@ pub fn send_swap_deposit(
             transmit_stored_proposal(lightclient).await
         })
     })
+}
+
+/// Sends a Devnet CATE-20 transfer from a wallet-owned transparent address.
+#[uniffi::export]
+pub fn send_cate20_transfer(
+    source: String,
+    ticker: String,
+    amount: String,
+    nonce: String,
+    recipient: String,
+) -> Result<String, ZingolibError> {
+    with_initialized_lightclient(|lightclient| {
+        RT.block_on(async move {
+            lightclient
+                .send_token_transfer(&source, &ticker, &amount, &nonce, &recipient)
+                .await
+                .map(|txid| txid.to_string())
+                .map_err(ffi_error)
+        })
+    })
+}
+
+#[uniffi::export]
+pub fn send_cate20_deploy(source: String, ticker: String) -> Result<String, ZingolibError> {
+    with_initialized_lightclient(|lightclient| {
+        RT.block_on(async move {
+            lightclient
+                .send_token_deploy(&source, &ticker)
+                .await
+                .map(|txid| txid.to_string())
+                .map_err(ffi_error)
+        })
+    })
+}
+
+#[uniffi::export]
+pub fn cate20_dex_build_intent(
+    source: String,
+    ticker: String,
+    amount: String,
+    nonce: String,
+    price_catemoto: String,
+    expiry_height: u32,
+    anchor_catemoto: String,
+) -> Result<String, ZingolibError> {
+    if !anchor_catemoto
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+        || !anchor_catemoto.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ZingolibError::InvalidInput("invalid anchor amount".into()));
+    }
+    let anchor = anchor_catemoto.parse::<u64>().map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid anchor amount",
+    ))?;
+    with_initialized_lightclient_read(|lightclient| {
+        RT.block_on(async {
+            lightclient
+                .wallet()
+                .read()
+                .await
+                .build_dex_intent_raw(
+                    &source,
+                    &ticker,
+                    &amount,
+                    &nonce,
+                    &price_catemoto,
+                    expiry_height,
+                    anchor,
+                )
+                .map_err(|error| ZingolibError::Wallet(error.to_string()))
+        })
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadyDexIntent {
+    network: String,
+    id: String,
+    txid: String,
+    anchor_vout: u32,
+    seller: String,
+    ticker: String,
+    amount: String,
+    price_catemoto: String,
+    nonce: String,
+    expiry_height: u32,
+    accepted_height: u32,
+    scanned_height: u32,
+    scanned_hash: String,
+    tip: u32,
+    confirmations: u32,
+    intent_activation_height: u32,
+    status: String,
+}
+
+fn accepted_dex_intent(
+    json: &str,
+) -> Result<wallet::transparent::DexIntentAcceptance, ZingolibError> {
+    let intent: ReadyDexIntent = serde_json::from_str(json).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid DEX intent response",
+    ))?;
+    if intent.network != "devnet"
+        || intent.status != "accepted"
+        || intent.anchor_vout != 1
+        || intent.id != format!("{}:1", intent.txid)
+        || intent.accepted_height < intent.intent_activation_height
+        || intent.accepted_height >= intent.expiry_height
+        || intent.tip < intent.scanned_height
+    {
+        return Err(ZingolibError::InvalidInput(
+            "DEX intent is not accepted".into(),
+        ));
+    }
+    wallet::transparent::DexIntentAcceptance::from_relay(
+        &intent.txid,
+        &intent.seller,
+        &intent.ticker,
+        &intent.amount,
+        &intent.nonce,
+        &intent.price_catemoto,
+        intent.expiry_height,
+        intent.accepted_height,
+        intent.scanned_height,
+        &intent.scanned_hash,
+        intent.confirmations,
+    )
+    .map_err(|error| ZingolibError::InvalidInput(error.to_string()))
+}
+
+#[uniffi::export]
+pub fn cate20_dex_sign_offer(
+    source: String,
+    ready_intent_json: String,
+) -> Result<String, ZingolibError> {
+    let accepted = accepted_dex_intent(&ready_intent_json)?;
+    let offer = with_wallet(|wallet| wallet.sign_dex_offer(&source, &accepted))?
+        .map_err(|error| ZingolibError::Wallet(error.to_string()))?;
+    serde_json::to_string(&offer).map_err(in_context(
+        ZingolibError::Wallet,
+        "cannot encode signed DEX offer",
+    ))
+}
+
+#[cfg(test)]
+mod cate20_dex_contract_tests {
+    use super::accepted_dex_intent;
+
+    #[test]
+    fn only_an_accepted_relay_response_reaches_signing() {
+        let txid = "ab".repeat(32);
+        let response = serde_json::json!({
+            "network": "devnet",
+            "id": format!("{txid}:1"),
+            "txid": txid,
+            "anchorVout": 1,
+            "seller": "cd".repeat(20),
+            "ticker": "CAT",
+            "amount": "1",
+            "priceCatemoto": "3000",
+            "nonce": "2",
+            "expiryHeight": 100,
+            "acceptedHeight": 51,
+            "scannedHeight": 60,
+            "scannedHash": "ef".repeat(32),
+            "tip": 60,
+            "confirmations": 10,
+            "intentActivationHeight": 1,
+            "status": "accepted",
+        });
+        let response = match std::env::var("CATE20_READY_INTENT_FIXTURE") {
+            Ok(path) => serde_json::from_slice(
+                &std::fs::read(path).expect("the DEX readiness response is available"),
+            )
+            .expect("the DEX readiness response is JSON"),
+            Err(_) => response,
+        };
+        let accepted =
+            accepted_dex_intent(&response.to_string()).expect("the relay response is accepted");
+        assert_eq!(accepted.confirmations, 10);
+        assert_eq!(&accepted.record[..7], b"CATS\x02\x01\x01");
+        for (field, bad) in [
+            ("status", serde_json::json!("expired")),
+            ("network", serde_json::json!("mainnet")),
+            ("priceCatemoto", serde_json::json!("03000")),
+            ("anchorVout", serde_json::json!(0)),
+        ] {
+            let mut changed = response.clone();
+            changed[field] = bad;
+            assert!(accepted_dex_intent(&changed.to_string()).is_err());
+        }
+    }
+}
+
+fn swap_key_hex(address: &str) -> Result<String, ZingolibError> {
+    with_wallet(|wallet| wallet.catecash_swap_key(address))?
+        .map(hex::encode)
+        .map_err(|e| ZingolibError::Wallet(e.to_string()))
+}
+
+fn swap_request<T: DeserializeOwned>(
+    address: &str,
+    request: &str,
+    key_name: &str,
+) -> Result<T, ZingolibError> {
+    let mut fields: serde_json::Value = serde_json::from_str(request).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid swap request",
+    ))?;
+    let object = fields
+        .as_object_mut()
+        .ok_or_else(|| ZingolibError::InvalidInput("swap request must be an object".into()))?;
+    object.insert(
+        key_name.into(),
+        serde_json::Value::String(swap_key_hex(address)?),
+    );
+    serde_json::from_value(fields).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid swap terms",
+    ))
+}
+
+fn swap_json<T: Serialize>(result: Result<T, String>) -> Result<String, ZingolibError> {
+    let swap = result.map_err(ZingolibError::InvalidInput)?;
+    serde_json::to_string(&swap)
+        .map_err(in_context(ZingolibError::Read, "swap serialization failed"))
+}
+
+#[uniffi::export]
+pub fn catecash_swap_public_key(address: String) -> Result<String, ZingolibError> {
+    catecash_browser_engine::swap::public_key(&swap_key_hex(&address)?)
+        .map_err(ZingolibError::InvalidInput)
+}
+
+#[uniffi::export]
+pub fn catecash_swap_prepare(address: String, request: String) -> Result<String, ZingolibError> {
+    let parsed = swap_request(&address, &request, "secret_hex")?;
+    swap_json(catecash_browser_engine::swap::prepare(parsed))
+}
+
+#[uniffi::export]
+pub fn catecash_swap_claim(address: String, request: String) -> Result<String, ZingolibError> {
+    let parsed = swap_request(&address, &request, "maker_secret_hex")?;
+    swap_json(catecash_browser_engine::swap::claim(parsed))
+}
+
+#[uniffi::export]
+pub fn catecash_swap_lock(request: String) -> Result<String, ZingolibError> {
+    let parsed = serde_json::from_str(&request)
+        .map_err(in_context(ZingolibError::InvalidInput, "invalid swap lock"))?;
+    swap_json(catecash_browser_engine::swap::lock_details(parsed))
+}
+
+#[uniffi::export]
+pub fn catecash_swap_secret() -> String {
+    hex::encode(rand::random::<[u8; 32]>())
 }
 
 /// Plans an immediate drain of the account's Orchard pool into Ironwood. Pure

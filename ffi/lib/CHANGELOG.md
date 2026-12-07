@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `cate20_dex_build_intent` returns a wallet-signed Devnet intent transaction for DEX submission.
+- `cate20_dex_sign_offer` validates an accepted Devnet intent response and signs the seller offer with wallet-owned keys.
+- `send_cate20_deploy` signs and broadcasts a Devnet standard token creation from its uppercase ticker.
+- `send_cate20_transfer` signs and broadcasts a Devnet CATE-20 transfer
+  from a wallet-owned transparent address and returns its transaction ID.
+- `catecash_swap_public_key`, `catecash_swap_prepare`, `catecash_swap_claim`, and
+  `catecash_swap_lock`, and `catecash_swap_secret` support the fixed-rate Catecash Mainnet HTLC. The native
+  wallet derives its signing key for a wallet-owned transparent address and
+  prepares the signed CATE refund before the app broadcasts the funding lock.
+- `get_balance` returns exact decimal atomic strings for Catecash scanned
+  pools, including aggregate balances above the legacy Zatoshis cap.
 - `mixnet_fetch(url, timeout_ms)` GETs one `https` URL on port 443 over the
   mixnet and answers `{ status, body, via_socks5, rtt_ms }`. Every HTTP
   status is a response, so the caller reads `status`. The call makes one
@@ -88,6 +99,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   three proposing calls now say so.
 
 ### Changed
+- `info_server` releases the client lock before requesting server diagnostics,
+  so a slow indexer response leaves wallet balance and sync reads available.
+- Wallet reads and the Catecash balance report release the client lock before
+  waiting for sync to release the wallet lock, so status reads continue during
+  a long scan batch.
+- Send fee previews, MAX sizing, shield previews, and the sync-status fallback
+  release the client lock before waiting for the wallet. A slow scan batch
+  cannot queue every diagnostic read behind a pending client writer.
+- Repeated `run_sync` polls return the running-session result before acquiring
+  the wallet lock, keeping the client lock free for balance and status reads.
 - **Breaking:** the package is `zingolib-ffi`, renamed from `zingo`, and its
   proxy feature is `zingolib-nym-proxy-ffi`, renamed from `zingo-nym-proxy-ffi`.
   The `[lib]` table pins the library name `zingo`, so the built libraries
@@ -187,6 +208,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dedicated migration transmission endpoint to set.
 
 ### Fixed
+- `get_spendable_balance_total` reports a transaction-sized Catecash amount
+  when the wallet holds more than 21 million spendable CATE.
 - An error message no longer repeats a cause that an outer error prints
   before other text of its own. It already did not repeat a cause printed at
   the end of the outer text.

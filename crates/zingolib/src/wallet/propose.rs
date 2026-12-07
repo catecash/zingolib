@@ -67,7 +67,7 @@ pub fn payment_pool(chain: &ChainType, chain_height: BlockHeight) -> ShieldedPoo
 
 impl LightWallet {
     /// Creates a proposal from a transaction request.
-    pub(crate) fn create_send_proposal(
+    pub fn create_send_proposal(
         &mut self,
         request: TransactionRequest,
         account_id: zip32::AccountId,
@@ -128,7 +128,7 @@ impl LightWallet {
     /// out again, up to [`SEND_ALL_PROPOSAL_ATTEMPTS`] times.
     ///
     /// If the amount never balances, the send-max proposal is returned.
-    pub(crate) fn create_send_all_proposal(
+    pub fn create_send_all_proposal(
         &mut self,
         address: ZcashAddress,
         memo: Option<MemoBytes>,
@@ -208,7 +208,7 @@ impl LightWallet {
     /// In other words, shield does not take a user-specified amount
     /// to shield, rather it consumes all transparent value in the wallet that
     /// can be consumed without costing more in zip317 fees than is being transferred.
-    pub(crate) fn create_shield_proposal(
+    pub fn create_shield_proposal(
         &mut self,
         account_id: zip32::AccountId,
     ) -> Result<crate::data::proposal::ProportionalFeeShieldProposal, ProposeShieldError> {
@@ -429,11 +429,35 @@ mod send_all_correction {
 
 #[cfg(test)]
 mod test {
+    use zcash_protocol::value::{COIN, MAX_MONEY};
     use zcash_protocol::{PoolType, ShieldedPool};
 
+    use super::recipient_amount;
     use crate::testutils::lightclient::from_inputs::transaction_request_from_send_inputs;
     use crate::testutils::synthetic_wallet::{self, SyntheticWalletBuilder};
     use crate::wallet::keys::unified::ReceiverSelection;
+
+    #[test]
+    fn send_all_proposes_a_capped_payment_from_a_large_wallet() {
+        let note = MAX_MONEY / 3 + COIN;
+        let mut wallet =
+            SyntheticWalletBuilder::new(zingo_test_vectors::seeds::HOSPITAL_MUSEUM_SEED)
+                .tip(20)
+                .ironwood_note(note)
+                .ironwood_note(note)
+                .ironwood_note(note)
+                .build();
+        let address = zcash_address::ZcashAddress::try_from_encoded(
+            &wallet.get_address(PoolType::Shielded(ShieldedPool::Ironwood)),
+        )
+        .expect("the synthetic wallet generated an Ironwood address");
+
+        let proposal = wallet
+            .create_send_all_proposal(address, None, zip32::AccountId::ZERO)
+            .expect("two notes fit one valid transaction");
+        assert!(recipient_amount(&proposal) > zcash_protocol::value::Zatoshis::ZERO);
+        assert!(recipient_amount(&proposal).into_u64() <= MAX_MONEY);
+    }
 
     /// Paying a unified address must target its best receiver: Orchard
     /// whenever the UA carries an orchard receiver, Sapling only when that
