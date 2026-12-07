@@ -4108,6 +4108,13 @@ mod cate20_dex_contract_tests {
             "intentActivationHeight": 1,
             "status": "accepted",
         });
+        let response = match std::env::var("CATE20_READY_INTENT_FIXTURE") {
+            Ok(path) => serde_json::from_slice(
+                &std::fs::read(path).expect("the DEX readiness response is available"),
+            )
+            .expect("the DEX readiness response is JSON"),
+            Err(_) => response,
+        };
         let accepted =
             accepted_dex_intent(&response.to_string()).expect("the relay response is accepted");
         assert_eq!(accepted.confirmations, 10);

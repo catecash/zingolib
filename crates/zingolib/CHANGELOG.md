@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Catecash Devnet wallet methods fund independent buyers, build CATS v2 intents
   as signed raw transactions for DEX submission or wallet-recorded sends,
   partially sign accepted offers, and produce buyer fill submissions with
-  wallet-owned transparent keys.
+  wallet-owned transparent keys. Seller signing rejects an intent at its
+  expiry height, matching the DEX readiness rule.
 - Devnet CATE-20 standard deployments use uppercase ASCII tickers, eight fixed decimals, and assign 42 billion displayed tokens to the creator.
 - `LightClient::server_connection` copies the current server URI and indexer
   for requests that must run without holding the client lock.

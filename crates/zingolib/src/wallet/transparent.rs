@@ -605,7 +605,7 @@ impl LightWallet {
                 .try_into()
                 .map_err(|_| WalletError::TransparentBuild("invalid intent expiry".into()))?,
         );
-        if current_height > expiry {
+        if current_height >= expiry {
             return Err(WalletError::TransparentBuild("intent expired".into()));
         }
         let scanned_block = self
@@ -1395,6 +1395,75 @@ mod tests {
             .expect("a confirmed accepted intent can be signed");
         catecash_standing_sale_writer::verify_intent_offer(&offer)
             .expect("the seller signature binds the fill");
+        let offer_json = serde_json::to_string(&offer).expect("the UniFFI offer serializes");
+        let parsed: catecash_standing_sale_writer::SignedIntentOffer =
+            serde_json::from_str(&offer_json).expect("the DEX offer parses without conversion");
+        assert_eq!(parsed.intent_txid, offer.intent_txid);
+        if let Ok(path) = std::env::var("CATE20_SIGNED_OFFER_FIXTURE") {
+            std::fs::write(path, offer_json).expect("the interop fixture is written");
+        }
+
+        let wrong_record = DexIntentAcceptance {
+            record: catecash_standing_sale_writer::encode_intent_record(
+                "CAT", "2", "2", "3000", 100,
+            )
+            .expect("the altered terms encode"),
+            ..accepted.clone()
+        };
+        assert!(
+            wallet
+                .sign_dex_offer(&encoded_address, &wrong_record)
+                .is_err()
+        );
+        let wrong_height = DexIntentAcceptance {
+            accepted_height: 52,
+            confirmations: 9,
+            ..accepted.clone()
+        };
+        assert!(
+            wallet
+                .sign_dex_offer(&encoded_address, &wrong_height)
+                .is_err()
+        );
+        let external = pepper_sync::keys::transparent::encode_address(
+            &wallet.chain_type(),
+            TransparentAddress::PublicKeyHash([2; 20]),
+        );
+        assert!(wallet.sign_dex_offer(&external, &accepted).is_err());
+        let selected_second = TxId::from_bytes(offer.seller[1].txid);
+        wallet
+            .wallet_transactions
+            .get_mut(&selected_second)
+            .expect("the second seller input is recorded")
+            .transparent_coins_mut()
+            .iter_mut()
+            .find(|coin| coin.output_id().output_index() == offer.seller[1].vout)
+            .expect("the selected seller input is recorded")
+            .set_spending_transaction(Some(TxId::from_bytes([0x79; 32])));
+        if let Ok(replacement) = wallet.sign_dex_offer(&encoded_address, &accepted) {
+            assert_ne!(
+                (replacement.seller[1].txid, replacement.seller[1].vout),
+                (offer.seller[1].txid, offer.seller[1].vout)
+            );
+        }
+        wallet
+            .wallet_transactions
+            .get_mut(&selected_second)
+            .expect("the second seller input is recorded")
+            .transparent_coins_mut()
+            .iter_mut()
+            .find(|coin| coin.output_id().output_index() == offer.seller[1].vout)
+            .expect("the selected seller input is recorded")
+            .set_spending_transaction(None);
+        wallet.sync_state = SyncState::new_for_test(vec![ScanRange::from_parts(
+            BlockHeight::from_u32(1)..BlockHeight::from_u32(101),
+            ScanPriority::Scanned,
+        )]);
+        assert!(wallet.sign_dex_offer(&encoded_address, &accepted).is_err());
+        wallet.sync_state = SyncState::new_for_test(vec![ScanRange::from_parts(
+            BlockHeight::from_u32(1)..BlockHeight::from_u32(61),
+            ScanPriority::Scanned,
+        )]);
 
         let (buyer_id, buyer_address) = wallet
             .generate_refund_addresses(1, ACCOUNT)
