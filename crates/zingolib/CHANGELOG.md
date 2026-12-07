@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Catecash Devnet wallet methods build CATS v2 intents, partially sign accepted
+  offers, and complete buyer fills with wallet-owned transparent keys.
+- Devnet CATE-20 standard deployments use uppercase ASCII tickers, eight fixed decimals, and assign 42 billion displayed tokens to the creator.
 - `LightClient::server_connection` copies the current server URI and indexer
   for requests that must run without holding the client lock.
 - Devnet CATE-20 transfers can be signed from a wallet-owned transparent

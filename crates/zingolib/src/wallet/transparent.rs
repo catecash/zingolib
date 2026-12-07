@@ -27,26 +27,101 @@ use zcash_transparent::builder::TransparentSigningSet;
 use zcash_transparent::bundle::{OutPoint, TxOut};
 use zcash_transparent::keys::TransparentKeyScope;
 
+pub use catecash_standing_sale_writer::SignedIntentOffer;
+use catecash_standing_sale_writer::{Coin as DexCoin, build_intent};
 use pepper_sync::keys::transparent::TransparentAddressId;
 use pepper_sync::wallet::KeyIdInterface;
 use pepper_sync::wallet::OutputInterface;
+use pepper_sync::wallet::TransparentCoin;
 
 use super::LightWallet;
 use super::error::{KeyError, WalletError};
 use crate::wallet::utils;
+
+#[derive(Clone)]
+pub struct DexIntentAcceptance {
+    pub txid: TxId,
+    pub seller: String,
+    pub accepted_height: u32,
+    pub scanned_height: u32,
+    pub scanned_hash: String,
+    pub confirmations: u32,
+    pub record: Vec<u8>,
+}
+
+impl DexIntentAcceptance {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_relay(
+        txid: &str,
+        seller: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        price_catemoto: &str,
+        expiry_height: u32,
+        accepted_height: u32,
+        scanned_height: u32,
+        scanned_hash: &str,
+        confirmations: u32,
+    ) -> Result<Self, WalletError> {
+        let txid = crate::utils::conversion::txid_from_hex_encoded_str(txid)
+            .map_err(WalletError::ConversionFailed)?;
+        let record = catecash_standing_sale_writer::encode_intent_record(
+            ticker,
+            amount,
+            nonce,
+            price_catemoto,
+            expiry_height,
+        )
+        .map_err(WalletError::TransparentBuild)?;
+        if seller.len() != 40
+            || !seller.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || scanned_hash.len() != 64
+            || !scanned_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(WalletError::TransparentBuild(
+                "invalid relay account or block hash".into(),
+            ));
+        }
+        Ok(Self {
+            txid,
+            seller: seller.to_ascii_lowercase(),
+            accepted_height,
+            scanned_height,
+            scanned_hash: scanned_hash.to_ascii_lowercase(),
+            confirmations,
+            record,
+        })
+    }
+}
+
+fn dex_coin(coin: &TransparentCoin, pubkey: &[u8]) -> DexCoin {
+    let outpoint: OutPoint = coin.output_id().into();
+    DexCoin {
+        txid: *outpoint.hash(),
+        vout: outpoint.n(),
+        value_zat: coin.value(),
+        pubkey: pubkey.to_vec(),
+        script_sig: Vec::new(),
+    }
+}
 
 /// The maximum size, in bytes, of an OP_RETURN payload that relays on the
 /// network. This is the same limit the upstream transaction builder
 /// enforces. Checking it here rejects an oversized payload before any
 /// wallet state changes.
 pub const MAX_OP_RETURN_BYTES: usize = 80;
+const MAX_TYPED_DEVNET_OP_RETURN_BYTES: usize = 106;
 
 /// A validated OP_RETURN payload of at most [`MAX_OP_RETURN_BYTES`] bytes.
 ///
 /// Construct with [`OpReturnData::new`]. The length is checked once, at
 /// construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpReturnData(Vec<u8>);
+pub struct OpReturnData {
+    bytes: Vec<u8>,
+    typed_devnet: bool,
+}
 
 impl OpReturnData {
     /// Validates `data` and wraps it. Fails if `data` exceeds the relay
@@ -58,12 +133,44 @@ impl OpReturnData {
                 max: MAX_OP_RETURN_BYTES,
             });
         }
-        Ok(Self(data))
+        Ok(Self {
+            bytes: data,
+            typed_devnet: false,
+        })
+    }
+
+    fn typed_devnet(data: Vec<u8>) -> Result<Self, OpReturnDataError> {
+        if data.len() > MAX_TYPED_DEVNET_OP_RETURN_BYTES {
+            return Err(OpReturnDataError::TooLong {
+                len: data.len(),
+                max: MAX_TYPED_DEVNET_OP_RETURN_BYTES,
+            });
+        }
+        Ok(Self {
+            bytes: data,
+            typed_devnet: true,
+        })
     }
 
     /// The validated payload bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    fn payload_limit_for(
+        &self,
+        chain_type: crate::config::ChainType,
+    ) -> Result<usize, WalletError> {
+        if self.typed_devnet {
+            if chain_type != crate::config::ChainType::CatecashDevnet {
+                return Err(WalletError::TransparentBuild(
+                    "typed CAT2 output requires Catecash Devnet".into(),
+                ));
+            }
+            Ok(MAX_TYPED_DEVNET_OP_RETURN_BYTES)
+        } else {
+            Ok(MAX_OP_RETURN_BYTES)
+        }
     }
 }
 
@@ -143,22 +250,103 @@ fn p2pkh_address(
     }
 }
 
+fn token_ticker(ticker: &str, standard: bool) -> Result<(), WalletError> {
+    if ticker.is_empty()
+        || ticker.len() > 8
+        || !ticker.bytes().all(|byte| {
+            if standard {
+                byte.is_ascii_uppercase()
+            } else {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit()
+            }
+        })
+    {
+        return Err(WalletError::TransparentBuild(
+            "invalid CATE-20 ticker".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn token_deploy_payload(ticker: &str) -> Result<OpReturnData, WalletError> {
+    token_ticker(ticker, true)?;
+    let mut payload = [0u8; 14];
+    payload[..6].copy_from_slice(b"CAT2\x03\x01");
+    payload[6..6 + ticker.len()].copy_from_slice(ticker.as_bytes());
+    OpReturnData::new(payload.to_vec()).map_err(|e| WalletError::TransparentBuild(e.to_string()))
+}
+
+fn typed_devnet_deploy_payload(ticker: &str) -> Result<OpReturnData, WalletError> {
+    token_ticker(ticker, true)?;
+    OpReturnData::typed_devnet(format!("CATE:1:D:CAT2:D:{ticker}").into_bytes())
+        .map_err(|e| WalletError::TransparentBuild(e.to_string()))
+}
+
+fn typed_devnet_transfer_payload(
+    ticker: &str,
+    amount: &str,
+    nonce: &str,
+    recipient_hash: [u8; 20],
+) -> Result<OpReturnData, WalletError> {
+    token_ticker(ticker, true)?;
+    const FIXED_SUPPLY: u128 = 42_000_000_000 * 100_000_000;
+    let amount_value = amount
+        .parse::<u128>()
+        .map_err(|_| WalletError::TransparentBuild("invalid CATE-20 amount".into()))?;
+    if amount_value == 0 || amount_value > FIXED_SUPPLY || amount != amount_value.to_string() {
+        return Err(WalletError::TransparentBuild(
+            "noncanonical CATE-20 amount".into(),
+        ));
+    }
+    let nonce_value = nonce
+        .parse::<u64>()
+        .map_err(|_| WalletError::TransparentBuild("invalid CATE-20 nonce".into()))?;
+    if nonce != nonce_value.to_string() {
+        return Err(WalletError::TransparentBuild(
+            "noncanonical CATE-20 nonce".into(),
+        ));
+    }
+    let payload = format!(
+        "CATE:1:D:CAT2:T:{ticker}:{amount}:{nonce}:{}",
+        hex::encode_upper(recipient_hash)
+    );
+    OpReturnData::typed_devnet(payload.into_bytes())
+        .map_err(|e| WalletError::TransparentBuild(e.to_string()))
+}
+
+fn token_deploy_payload_for_chain(
+    chain_type: crate::config::ChainType,
+    ticker: &str,
+) -> Result<OpReturnData, WalletError> {
+    if chain_type == crate::config::ChainType::CatecashDevnet {
+        typed_devnet_deploy_payload(ticker)
+    } else {
+        token_deploy_payload(ticker)
+    }
+}
+
+fn token_transfer_payload_for_chain(
+    chain_type: crate::config::ChainType,
+    ticker: &str,
+    amount: &str,
+    nonce: &str,
+    recipient_hash: [u8; 20],
+) -> Result<OpReturnData, WalletError> {
+    if chain_type == crate::config::ChainType::CatecashDevnet {
+        typed_devnet_transfer_payload(ticker, amount, nonce, recipient_hash)
+    } else {
+        token_transfer_payload(ticker, amount, nonce, recipient_hash)
+    }
+}
+
 fn token_transfer_payload(
     ticker: &str,
     amount: &str,
     nonce: &str,
     recipient_hash: [u8; 20],
 ) -> Result<OpReturnData, WalletError> {
-    if ticker.is_empty()
-        || ticker.len() > 8
-        || !ticker
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-    {
-        return Err(WalletError::TransparentBuild(
-            "invalid CATE-20 ticker".into(),
-        ));
-    }
+    let standard = ticker.bytes().any(|byte| byte.is_ascii_uppercase());
+    token_ticker(ticker, standard)?;
     let amount = amount
         .parse::<u128>()
         .map_err(|_| WalletError::TransparentBuild("invalid CATE-20 amount".into()))?;
@@ -171,7 +359,11 @@ fn token_transfer_payload(
         .parse::<u64>()
         .map_err(|_| WalletError::TransparentBuild("invalid CATE-20 nonce".into()))?;
     let mut payload = [0u8; 58];
-    payload[..6].copy_from_slice(b"CAT2\x01\x03");
+    payload[..6].copy_from_slice(if standard {
+        b"CAT2\x03\x03"
+    } else {
+        b"CAT2\x01\x03"
+    });
     payload[6..6 + ticker.len()].copy_from_slice(ticker.as_bytes());
     payload[14..30].copy_from_slice(&amount.to_be_bytes());
     payload[30..38].copy_from_slice(&nonce.to_be_bytes());
@@ -180,6 +372,365 @@ fn token_transfer_payload(
 }
 
 impl LightWallet {
+    pub fn build_dex_intent(
+        &mut self,
+        encoded_source: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        price_catemoto: &str,
+        expiry_height: u32,
+        anchor_zat: u64,
+    ) -> Result<TxId, WalletError> {
+        if self.chain_type != crate::config::ChainType::CatecashDevnet {
+            return Err(WalletError::TransparentBuild(
+                "DEX intent requires Catecash Devnet".into(),
+            ));
+        }
+        let record = catecash_standing_sale_writer::encode_intent_record(
+            ticker,
+            amount,
+            nonce,
+            price_catemoto,
+            expiry_height,
+        )
+        .map_err(WalletError::TransparentBuild)?;
+        let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
+        let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
+            WalletError::TransparentBuild("intent source address is outside this wallet".into())
+        })?;
+        let target_height = self
+            .get_migration_heights()?
+            .ok_or(WalletError::NoSyncData)?
+            .0;
+        let tip_height = u32::from(target_height).saturating_sub(1);
+        let fee_zat = self
+            .dex_intent_fee(&source, &record, target_height)?
+            .into_u64();
+        let required = anchor_zat.checked_add(fee_zat).ok_or_else(|| {
+            WalletError::TransparentBuild("intent funding amount overflow".into())
+        })?;
+        let coin = self
+            .spendable_transparent_coins(target_height, false, false)
+            .into_iter()
+            .filter(|coin| coin.address() == encoded_source)
+            .filter(|coin| {
+                self.output_transaction(*coin)
+                    .transaction()
+                    .transparent_bundle()
+                    .is_some_and(|bundle| !bundle.is_coinbase())
+            })
+            .filter(|coin| {
+                self.output_transaction(*coin)
+                    .status()
+                    .get_confirmed_height()
+                    .is_some_and(|height| {
+                        u32::from(target_height).saturating_sub(u32::from(height)) >= 10
+                    })
+            })
+            .filter(|coin| {
+                coin.value() == required || coin.value() >= required.saturating_add(1_000)
+            })
+            .min_by_key(|coin| coin.value())
+            .ok_or_else(|| {
+                WalletError::TransparentBuild(
+                    "a confirmed CATE output is needed for the intent".into(),
+                )
+            })?;
+        let spending = self.unified_spending_key(address_id.account_id())?;
+        let secret = spending
+            .transparent()
+            .derive_secret_key(
+                TransparentKeyScope::from(address_id.scope()),
+                address_id.address_index(),
+            )
+            .map_err(|e| {
+                WalletError::TransparentBuild(format!("transparent key derivation: {e}"))
+            })?;
+        let secret =
+            secp256k1::SecretKey::from_secret_bytes(secret.to_secret_bytes()).map_err(|e| {
+                WalletError::TransparentBuild(format!("transparent key conversion: {e}"))
+            })?;
+        let pubkey = secp256k1::PublicKey::from_secret_key(&secret);
+        let source_coin = dex_coin(coin, &pubkey.serialize());
+        let raw = build_intent(
+            source_coin,
+            &secret,
+            record,
+            tip_height,
+            anchor_zat,
+            fee_zat,
+        )
+        .map_err(WalletError::TransparentBuild)?;
+        self.record_transparent_transaction(&raw, target_height)
+    }
+
+    fn verify_dex_acceptance(
+        &self,
+        accepted: &DexIntentAcceptance,
+        current_height: u32,
+    ) -> Result<(), WalletError> {
+        if accepted.record.len() != 51
+            || accepted.accepted_height == 0
+            || accepted.accepted_height > accepted.scanned_height
+            || accepted.scanned_height > current_height
+            || accepted.confirmations != accepted.scanned_height - accepted.accepted_height + 1
+        {
+            return Err(WalletError::TransparentBuild(
+                "invalid accepted intent position".into(),
+            ));
+        }
+        let expiry = u32::from_be_bytes(
+            accepted.record[47..51]
+                .try_into()
+                .map_err(|_| WalletError::TransparentBuild("invalid intent expiry".into()))?,
+        );
+        if current_height > expiry {
+            return Err(WalletError::TransparentBuild("intent expired".into()));
+        }
+        let scanned_block = self
+            .wallet_blocks
+            .get(&BlockHeight::from_u32(accepted.scanned_height))
+            .ok_or_else(|| {
+                WalletError::TransparentBuild("relay block is not in the wallet chain".into())
+            })?;
+        if scanned_block.block_hash().to_string() != accepted.scanned_hash {
+            return Err(WalletError::TransparentBuild(
+                "relay block differs from wallet chain".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn sign_dex_offer(
+        &self,
+        encoded_source: &str,
+        accepted: &DexIntentAcceptance,
+    ) -> Result<SignedIntentOffer, WalletError> {
+        if self.chain_type != crate::config::ChainType::CatecashDevnet {
+            return Err(WalletError::TransparentBuild(
+                "DEX offer requires Catecash Devnet".into(),
+            ));
+        }
+        let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
+        let TransparentAddress::PublicKeyHash(source_hash) = source else {
+            unreachable!()
+        };
+        if hex::encode(source_hash) != accepted.seller {
+            return Err(WalletError::TransparentBuild(
+                "relay seller differs from wallet source".into(),
+            ));
+        }
+        let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
+            WalletError::TransparentBuild("offer source address is outside this wallet".into())
+        })?;
+        let target_height = self
+            .get_migration_heights()?
+            .ok_or(WalletError::NoSyncData)?
+            .0;
+        let current_height = u32::from(target_height).saturating_sub(1);
+        self.verify_dex_acceptance(accepted, current_height)?;
+        let intent = self
+            .wallet_transactions
+            .get(&accepted.txid)
+            .ok_or(WalletError::TransactionNotFound(accepted.txid))?;
+        if intent.status().get_confirmed_height().map(u32::from) != Some(accepted.accepted_height) {
+            return Err(WalletError::TransparentBuild(
+                "intent confirmation differs from relay".into(),
+            ));
+        }
+        let bundle = intent.transaction().transparent_bundle().ok_or_else(|| {
+            WalletError::TransparentBuild("intent has no transparent bundle".into())
+        })?;
+        let script: zcash_transparent::address::Script = source.script().into();
+        if bundle.vout.len() < 2
+            || null_data_payload(bundle.vout[0].script_pubkey().0.0.as_slice())
+                != Some(accepted.record.clone())
+            || *bundle.vout[1].script_pubkey() != script
+        {
+            return Err(WalletError::TransparentBuild(
+                "accepted intent transaction differs from wallet".into(),
+            ));
+        }
+        let coins = self.spendable_transparent_coins(target_height, false, false);
+        let anchor = coins
+            .iter()
+            .copied()
+            .find(|coin| {
+                coin.output_id().txid() == accepted.txid && coin.output_id().output_index() == 1
+            })
+            .ok_or_else(|| {
+                WalletError::TransparentBuild("intent anchor is spent or unavailable".into())
+            })?;
+        if anchor.address() != encoded_source {
+            return Err(WalletError::TransparentBuild(
+                "intent anchor belongs to another address".into(),
+            ));
+        }
+        let second = coins
+            .into_iter()
+            .filter(|coin| coin.address() == encoded_source)
+            .filter(|coin| coin.output_id() != anchor.output_id())
+            .filter(|coin| coin.value() > 0)
+            .min_by_key(|coin| coin.value())
+            .ok_or_else(|| {
+                WalletError::TransparentBuild("second seller input is unavailable".into())
+            })?;
+        let spending = self.unified_spending_key(address_id.account_id())?;
+        let secret = spending
+            .transparent()
+            .derive_secret_key(
+                TransparentKeyScope::from(address_id.scope()),
+                address_id.address_index(),
+            )
+            .map_err(|e| {
+                WalletError::TransparentBuild(format!("transparent key derivation: {e}"))
+            })?;
+        let secret =
+            secp256k1::SecretKey::from_secret_bytes(secret.to_secret_bytes()).map_err(|e| {
+                WalletError::TransparentBuild(format!("transparent key conversion: {e}"))
+            })?;
+        let pubkey = secp256k1::PublicKey::from_secret_key(&secret).serialize();
+        let display_txid: [u8; 32] = hex::decode(accepted.txid.to_string())
+            .map_err(|e| WalletError::TransparentBuild(format!("intent txid encoding: {e}")))?
+            .try_into()
+            .map_err(|_| WalletError::TransparentBuild("intent txid length".into()))?;
+        let offer = catecash_standing_sale_writer::seller_sign_intent_fill(
+            [dex_coin(anchor, &pubkey), dex_coin(second, &pubkey)],
+            &secret,
+            accepted.record.clone(),
+            display_txid,
+        )
+        .map_err(WalletError::TransparentBuild)?;
+        catecash_standing_sale_writer::verify_intent_offer(&offer)
+            .map_err(WalletError::TransparentBuild)?;
+        Ok(offer)
+    }
+
+    pub fn build_dex_fill(
+        &self,
+        encoded_source: &str,
+        accepted: &DexIntentAcceptance,
+        offer: &SignedIntentOffer,
+    ) -> Result<Vec<u8>, WalletError> {
+        if self.chain_type != crate::config::ChainType::CatecashDevnet {
+            return Err(WalletError::TransparentBuild(
+                "DEX fill requires Catecash Devnet".into(),
+            ));
+        }
+        catecash_standing_sale_writer::verify_intent_offer(offer)
+            .map_err(WalletError::TransparentBuild)?;
+        let display_txid: [u8; 32] = hex::decode(accepted.txid.to_string())
+            .map_err(|e| WalletError::TransparentBuild(format!("intent txid encoding: {e}")))?
+            .try_into()
+            .map_err(|_| WalletError::TransparentBuild("intent txid length".into()))?;
+        if offer.intent_txid != display_txid || offer.intent_record != accepted.record {
+            return Err(WalletError::TransparentBuild(
+                "offer differs from accepted intent".into(),
+            ));
+        }
+        let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
+        let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
+            WalletError::TransparentBuild("buyer source address is outside this wallet".into())
+        })?;
+        let target_height = self
+            .get_migration_heights()?
+            .ok_or(WalletError::NoSyncData)?
+            .0;
+        let current_height = u32::from(target_height).saturating_sub(1);
+        self.verify_dex_acceptance(accepted, current_height)?;
+        let price = offer
+            .payout_zat
+            .checked_sub(offer.seller[0].value_zat)
+            .and_then(|amount| amount.checked_sub(offer.seller[1].value_zat))
+            .ok_or_else(|| WalletError::TransparentBuild("invalid seller payout".into()))?;
+        let fee = self
+            .dex_fill_fee(&source, &offer.fill_record, target_height)?
+            .into_u64();
+        let minimum = price
+            .checked_add(fee)
+            .ok_or_else(|| WalletError::TransparentBuild("buyer funding amount overflow".into()))?;
+        let coin = self
+            .spendable_transparent_coins(target_height, false, false)
+            .into_iter()
+            .filter(|coin| coin.address() == encoded_source)
+            .filter(|coin| coin.value() == minimum || coin.value() >= minimum.saturating_add(1_000))
+            .min_by_key(|coin| coin.value())
+            .ok_or_else(|| {
+                WalletError::TransparentBuild("confirmed buyer funding is unavailable".into())
+            })?;
+        let spending = self.unified_spending_key(address_id.account_id())?;
+        let secret = spending
+            .transparent()
+            .derive_secret_key(
+                TransparentKeyScope::from(address_id.scope()),
+                address_id.address_index(),
+            )
+            .map_err(|e| {
+                WalletError::TransparentBuild(format!("transparent key derivation: {e}"))
+            })?;
+        let secret =
+            secp256k1::SecretKey::from_secret_bytes(secret.to_secret_bytes()).map_err(|e| {
+                WalletError::TransparentBuild(format!("transparent key conversion: {e}"))
+            })?;
+        let pubkey = secp256k1::PublicKey::from_secret_key(&secret).serialize();
+        let buyer = dex_coin(coin, &pubkey);
+        let raw =
+            catecash_standing_sale_writer::buyer_fill_intent(offer, buyer.clone(), &secret, fee)
+                .map_err(WalletError::TransparentBuild)?;
+        catecash_standing_sale_writer::verify_intent_fill(offer, &buyer, &raw)
+            .map_err(WalletError::TransparentBuild)?;
+        Ok(raw)
+    }
+
+    fn dex_fill_fee(
+        &self,
+        buyer: &TransparentAddress,
+        record: &[u8],
+        target_height: BlockHeight,
+    ) -> Result<Zatoshis, WalletError> {
+        use zcash_transparent::builder::TransparentBuilder;
+
+        let mut outputs = TransparentBuilder::empty();
+        let dust = Zatoshis::from_u64(1_000)?;
+        outputs
+            .add_output(buyer, dust)
+            .map_err(|e| WalletError::TransparentBuild(format!("seller payout estimate: {e:?}")))?;
+        outputs
+            .add_null_data_output(record)
+            .map_err(|e| WalletError::TransparentBuild(format!("fill record estimate: {e:?}")))?;
+        outputs
+            .add_output(buyer, dust)
+            .map_err(|e| WalletError::TransparentBuild(format!("buyer change estimate: {e:?}")))?;
+        self.transparent_fee(&outputs, 3, target_height)
+    }
+
+    fn dex_intent_fee(
+        &self,
+        source: &TransparentAddress,
+        record: &[u8],
+        target_height: BlockHeight,
+    ) -> Result<Zatoshis, WalletError> {
+        use zcash_transparent::builder::TransparentBuilder;
+
+        let mut outputs = TransparentBuilder::empty();
+        outputs
+            .add_null_data_output(record)
+            .map_err(|e| WalletError::TransparentBuild(format!("intent record: {e:?}")))?;
+        let dust = Zatoshis::from_u64(1_000)?;
+        outputs
+            .add_output(source, dust)
+            .map_err(|e| WalletError::TransparentBuild(format!("intent anchor: {e:?}")))?;
+        outputs
+            .add_output(source, dust)
+            .map_err(|e| WalletError::TransparentBuild(format!("intent change: {e:?}")))?;
+        self.transparent_fee(&outputs, 1, target_height)
+    }
+
+    pub fn build_token_deploy(&mut self, source: &str, ticker: &str) -> Result<TxId, WalletError> {
+        let data = token_deploy_payload_for_chain(self.chain_type, ticker)?;
+        self.build_token_record(source, &data)
+    }
     /// Encodes a Devnet CATE-20 transfer and spends CATE from the token source address.
     pub fn build_token_transfer(
         &mut self,
@@ -199,7 +750,7 @@ impl LightWallet {
         else {
             unreachable!()
         };
-        let data = token_transfer_payload(ticker, amount, nonce, hash)?;
+        let data = token_transfer_payload_for_chain(self.chain_type, ticker, amount, nonce, hash)?;
         self.build_token_record(source, &data)
     }
 
@@ -209,9 +760,14 @@ impl LightWallet {
         encoded_source: &str,
         data: &OpReturnData,
     ) -> Result<TxId, WalletError> {
-        if self.chain_type != crate::config::ChainType::CatecashDevnet {
+        if !matches!(
+            self.chain_type,
+            crate::config::ChainType::CatecashDevnet
+                | crate::config::ChainType::CatecashTestnet
+                | crate::config::ChainType::CatecashMainnet
+        ) {
             return Err(WalletError::TransparentBuild(
-                "CATE-20 sends require Devnet".into(),
+                "CATE-20 sends require a Catecash network".into(),
             ));
         }
         let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
@@ -312,8 +868,6 @@ impl LightWallet {
         data: &OpReturnData,
         target_height: BlockHeight,
     ) -> Result<Zatoshis, WalletError> {
-        use zcash_primitives::transaction::fees::FeeRule as _;
-        use zcash_primitives::transaction::fees::transparent::{InputSize, OutputView as _};
         use zcash_transparent::builder::TransparentBuilder;
 
         let mut outputs = TransparentBuilder::empty();
@@ -321,14 +875,29 @@ impl LightWallet {
             WalletError::TransparentBuild(format!("fee estimate recipient output: {e:?}"))
         })?;
         outputs
-            .add_null_data_output(data.as_bytes())
+            .add_null_data_output_with_limit(
+                data.as_bytes(),
+                data.payload_limit_for(self.chain_type)?,
+            )
             .map_err(|e| WalletError::TransparentBuild(format!("fee estimate op_return: {e:?}")))?;
+
+        self.transparent_fee(&outputs, 1, target_height)
+    }
+
+    fn transparent_fee(
+        &self,
+        outputs: &zcash_transparent::builder::TransparentBuilder,
+        input_count: usize,
+        target_height: BlockHeight,
+    ) -> Result<Zatoshis, WalletError> {
+        use zcash_primitives::transaction::fees::FeeRule as _;
+        use zcash_primitives::transaction::fees::transparent::{InputSize, OutputView as _};
 
         self.effective_fee_rule()
             .fee_required(
                 &self.chain_type,
                 target_height,
-                [InputSize::STANDARD_P2PKH],
+                std::iter::repeat_n(InputSize::STANDARD_P2PKH, input_count),
                 outputs.outputs().iter().map(|out| out.serialized_size()),
                 0,
                 0,
@@ -415,7 +984,10 @@ impl LightWallet {
             .add_transparent_output(recipient, amount)
             .map_err(|e| WalletError::TransparentBuild(format!("recipient output: {e:?}")))?;
         builder
-            .add_transparent_null_data_output::<std::convert::Infallible>(data.as_bytes())
+            .add_transparent_null_data_output_with_limit::<std::convert::Infallible>(
+                data.as_bytes(),
+                data.payload_limit_for(self.chain_type)?,
+            )
             .map_err(|e| WalletError::TransparentBuild(format!("op_return: {e:?}")))?;
 
         let prover = utils::LazySaplingProver::default();
@@ -517,6 +1089,365 @@ mod tests {
     use super::*;
     use crate::testutils::synthetic_wallet::SyntheticWalletBuilder;
     use crate::wallet::LightWallet;
+
+    #[test]
+    fn wallet_intent_uses_the_dex_carrier_and_anchor_positions() {
+        use pepper_sync::sync::{ScanPriority, ScanRange};
+        use pepper_sync::wallet::{SyncState, TransactionRecord, TransparentCoin, WalletBlock};
+        use zl_common::engine::{
+            TransactionRecordOps as _, TransactionRecordParts, TransparentCoinOps as _,
+            WalletBlockOps as _, WalletBlockParts,
+        };
+        use zl_common::status::ConfirmationStatus;
+        use zl_common::wallet::TreeBounds;
+
+        let mut wallet = LightWallet::new(
+            crate::config::ChainType::CatecashDevnet,
+            crate::config::WalletConfig::MnemonicPhrase {
+                mnemonic_phrase: zingo_test_vectors::seeds::HOSPITAL_MUSEUM_SEED.to_string(),
+                no_of_accounts: NonZeroU32::new(1).expect("one account is nonzero"),
+                birthday: 1,
+                wallet_settings: crate::wallet::WalletSettings::default(),
+            },
+        )
+        .expect("the seed constructs a Devnet wallet");
+        wallet.sync_state = SyncState::new_for_test(vec![ScanRange::from_parts(
+            BlockHeight::from_u32(1)..BlockHeight::from_u32(51),
+            ScanPriority::Scanned,
+        )]);
+        let (address_id, encoded_address) = wallet
+            .transparent_addresses()
+            .iter()
+            .next()
+            .map(|(id, address)| (*id, address.clone()))
+            .expect("the wallet derives a transparent address");
+        let spending = wallet
+            .unified_spending_key(address_id.account_id())
+            .expect("the account has a spending key");
+        let derived = spending
+            .transparent()
+            .derive_secret_key(
+                TransparentKeyScope::from(address_id.scope()),
+                address_id.address_index(),
+            )
+            .expect("the wallet derives its transparent key");
+        let secret = secp256k1::SecretKey::from_secret_bytes(derived.to_secret_bytes())
+            .expect("the derived scalar is valid");
+        let pubkey = secp256k1::PublicKey::from_secret_key(&secret).serialize();
+        let sender_secret =
+            secp256k1::SecretKey::from_secret_bytes([9; 32]).expect("the fixture scalar is valid");
+        let sender_pubkey = secp256k1::PublicKey::from_secret_key(&sender_secret).serialize();
+        let source = DexCoin {
+            txid: [7; 32],
+            vout: 0,
+            value_zat: 300_000,
+            pubkey: sender_pubkey.to_vec(),
+            script_sig: Vec::new(),
+        };
+        let funding = catecash_standing_sale_writer::fund_buyer(
+            source,
+            &sender_secret,
+            &pubkey,
+            200_000,
+            5_000,
+            20,
+        )
+        .expect("the fixture funds the wallet");
+        let funding_tx = Transaction::read(funding.as_slice(), BranchId::Catecash)
+            .expect("the funding transaction parses");
+        let funding_txid = funding_tx.txid();
+        let output = &funding_tx
+            .transparent_bundle()
+            .expect("the funding is transparent")
+            .vout[0];
+        let source_script = output.script_pubkey().clone();
+        let coin = TransparentCoin::from_parts(
+            pepper_sync::wallet::OutputId::new(funding_txid, 0),
+            address_id,
+            encoded_address.clone(),
+            source_script.clone(),
+            output.value(),
+        );
+        wallet.wallet_transactions.insert(
+            funding_txid,
+            TransactionRecord::from_parts(TransactionRecordParts {
+                txid: funding_txid,
+                status: ConfirmationStatus::Confirmed(BlockHeight::from_u32(20)),
+                transaction: funding_tx,
+                datetime: 0,
+                transparent_coins: vec![coin],
+                sapling_notes: Vec::new(),
+                orchard_notes: Vec::new(),
+                ironwood_notes: Vec::new(),
+                outgoing_sapling_notes: Vec::new(),
+                outgoing_orchard_notes: Vec::new(),
+                outgoing_ironwood_notes: Vec::new(),
+            }),
+        );
+        let txid = wallet
+            .build_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 100, 2_000)
+            .expect("the wallet builds a signed intent");
+        let bundle = wallet
+            .wallet_transactions
+            .get(&txid)
+            .expect("the calculated intent is recorded")
+            .transaction()
+            .transparent_bundle()
+            .expect("the intent has transparent outputs");
+        assert_eq!(
+            null_data_payload(bundle.vout[0].script_pubkey().0.0.as_slice()),
+            Some(
+                catecash_standing_sale_writer::encode_intent_record("CAT", "1", "2", "3000", 100)
+                    .expect("the terms encode")
+            )
+        );
+        assert_eq!(bundle.vout[1].value().into_u64(), 2_000);
+        assert_eq!(bundle.vout[1].script_pubkey(), &source_script);
+
+        let second_txid = TxId::from_bytes([8; 32]);
+        let second_coin = TransparentCoin::from_parts(
+            pepper_sync::wallet::OutputId::new(second_txid, 0),
+            address_id,
+            encoded_address.clone(),
+            source_script,
+            Zatoshis::from_u64(30_000).expect("the fixture value is valid"),
+        );
+        wallet.wallet_transactions.insert(
+            second_txid,
+            TransactionRecord::new_for_test(
+                second_txid,
+                ConfirmationStatus::Confirmed(BlockHeight::from_u32(20)),
+            )
+            .with_transparent_coins_for_test(vec![second_coin]),
+        );
+        wallet
+            .wallet_transactions
+            .get_mut(&txid)
+            .expect("the calculated intent is recorded")
+            .update_status(
+                ConfirmationStatus::Confirmed(BlockHeight::from_u32(51)),
+                0,
+                false,
+            );
+        wallet.sync_state = SyncState::new_for_test(vec![ScanRange::from_parts(
+            BlockHeight::from_u32(1)..BlockHeight::from_u32(61),
+            ScanPriority::Scanned,
+        )]);
+        let block_hash = zcash_primitives::block::BlockHash([0xaa; 32]);
+        wallet.wallet_blocks.insert(
+            BlockHeight::from_u32(60),
+            WalletBlock::from_parts(WalletBlockParts {
+                block_height: BlockHeight::from_u32(60),
+                block_hash,
+                prev_hash: zcash_primitives::block::BlockHash([0x99; 32]),
+                time: 0,
+                txids: Vec::new(),
+                tree_bounds: TreeBounds {
+                    sapling_initial_tree_size: 0,
+                    sapling_final_tree_size: 0,
+                    orchard_initial_tree_size: 0,
+                    orchard_final_tree_size: 0,
+                    ironwood_initial_tree_size: 0,
+                    ironwood_final_tree_size: 0,
+                },
+            }),
+        );
+        let accepted = DexIntentAcceptance {
+            txid,
+            seller: {
+                let TransparentAddress::PublicKeyHash(hash) =
+                    p2pkh_address(wallet.chain_type().network_type(), &encoded_address)
+                        .expect("the seller address decodes")
+                else {
+                    unreachable!()
+                };
+                hex::encode(hash)
+            },
+            accepted_height: 51,
+            scanned_height: 60,
+            scanned_hash: block_hash.to_string(),
+            confirmations: 10,
+            record: catecash_standing_sale_writer::encode_intent_record(
+                "CAT", "1", "2", "3000", 100,
+            )
+            .expect("the terms encode"),
+        };
+        let offer = wallet
+            .sign_dex_offer(&encoded_address, &accepted)
+            .expect("a confirmed accepted intent can be signed");
+        catecash_standing_sale_writer::verify_intent_offer(&offer)
+            .expect("the seller signature binds the fill");
+
+        let (buyer_id, buyer_address) = wallet
+            .generate_refund_addresses(1, ACCOUNT)
+            .expect("the wallet derives a buyer address")
+            .into_iter()
+            .next()
+            .expect("one buyer address was requested");
+        let encoded_buyer =
+            pepper_sync::keys::transparent::encode_address(&wallet.chain_type(), buyer_address);
+        let buyer_spending = wallet
+            .unified_spending_key(buyer_id.account_id())
+            .expect("the buyer account has a spending key");
+        let buyer_derived = buyer_spending
+            .transparent()
+            .derive_secret_key(
+                TransparentKeyScope::from(buyer_id.scope()),
+                buyer_id.address_index(),
+            )
+            .expect("the wallet derives the buyer key");
+        let buyer_secret = secp256k1::SecretKey::from_secret_bytes(buyer_derived.to_secret_bytes())
+            .expect("the buyer scalar is valid");
+        let buyer_pubkey = secp256k1::PublicKey::from_secret_key(&buyer_secret).serialize();
+        let buyer_funding_source = DexCoin {
+            txid: [9; 32],
+            vout: 0,
+            value_zat: 300_000,
+            pubkey: sender_pubkey.to_vec(),
+            script_sig: Vec::new(),
+        };
+        let buyer_funding = catecash_standing_sale_writer::fund_buyer(
+            buyer_funding_source,
+            &sender_secret,
+            &buyer_pubkey,
+            100_000,
+            5_000,
+            20,
+        )
+        .expect("the fixture funds the buyer");
+        let buyer_funding_tx = Transaction::read(buyer_funding.as_slice(), BranchId::Catecash)
+            .expect("the buyer funding transaction parses");
+        let buyer_funding_txid = buyer_funding_tx.txid();
+        let buyer_output = &buyer_funding_tx
+            .transparent_bundle()
+            .expect("the buyer funding is transparent")
+            .vout[0];
+        let buyer_coin = TransparentCoin::from_parts(
+            pepper_sync::wallet::OutputId::new(buyer_funding_txid, 0),
+            buyer_id,
+            encoded_buyer.clone(),
+            buyer_output.script_pubkey().clone(),
+            buyer_output.value(),
+        );
+        let expected_buyer = dex_coin(&buyer_coin, &buyer_pubkey);
+        wallet.wallet_transactions.insert(
+            buyer_funding_txid,
+            TransactionRecord::from_parts(TransactionRecordParts {
+                txid: buyer_funding_txid,
+                status: ConfirmationStatus::Confirmed(BlockHeight::from_u32(20)),
+                transaction: buyer_funding_tx,
+                datetime: 0,
+                transparent_coins: vec![buyer_coin],
+                sapling_notes: Vec::new(),
+                orchard_notes: Vec::new(),
+                ironwood_notes: Vec::new(),
+                outgoing_sapling_notes: Vec::new(),
+                outgoing_orchard_notes: Vec::new(),
+                outgoing_ironwood_notes: Vec::new(),
+            }),
+        );
+        let fill = wallet
+            .build_dex_fill(&encoded_buyer, &accepted, &offer)
+            .expect("the buyer signs the verified offer");
+        catecash_standing_sale_writer::verify_intent_fill(&offer, &expected_buyer, &fill)
+            .expect("the buyer signature binds the payment and fill");
+        let mut wrong_payment = offer.clone();
+        wrong_payment.payout_zat += 1;
+        assert!(
+            wallet
+                .build_dex_fill(&encoded_buyer, &accepted, &wrong_payment)
+                .is_err()
+        );
+        let mut wrong_signature = offer.clone();
+        wrong_signature.seller[0].script_sig[1] ^= 1;
+        assert!(
+            wallet
+                .build_dex_fill(&encoded_buyer, &accepted, &wrong_signature)
+                .is_err()
+        );
+        wallet
+            .wallet_transactions
+            .get_mut(&buyer_funding_txid)
+            .expect("the buyer funding is recorded")
+            .transparent_coins_mut()[0]
+            .set_spending_transaction(Some(TxId::from_bytes([0x77; 32])));
+        assert!(wallet.build_dex_fill(&encoded_buyer, &accepted, &offer).is_err());
+        wallet
+            .wallet_transactions
+            .get_mut(&buyer_funding_txid)
+            .expect("the buyer funding is recorded")
+            .transparent_coins_mut()[0]
+            .set_spending_transaction(None);
+        let wrong_block = DexIntentAcceptance {
+            scanned_hash: "00".repeat(32),
+            ..accepted.clone()
+        };
+        assert!(
+            wallet
+                .sign_dex_offer(&encoded_address, &wrong_block)
+                .is_err()
+        );
+        let mut saved = Vec::new();
+        let chain = wallet.chain_type();
+        wallet
+            .write(&mut saved, &chain)
+            .expect("the wallet serializes before restart");
+        let mut restarted =
+            LightWallet::read(saved.as_slice(), chain).expect("the wallet reopens after restart");
+        restarted
+            .sign_dex_offer(&encoded_address, &accepted)
+            .expect("the accepted intent remains signable after restart");
+        restarted
+            .build_dex_fill(&encoded_buyer, &accepted, &offer)
+            .expect("the buyer can fill after restart");
+        restarted.wallet_blocks.insert(
+            BlockHeight::from_u32(60),
+            WalletBlock::from_parts(WalletBlockParts {
+                block_height: BlockHeight::from_u32(60),
+                block_hash: zcash_primitives::block::BlockHash([0xbb; 32]),
+                prev_hash: zcash_primitives::block::BlockHash([0x99; 32]),
+                time: 0,
+                txids: Vec::new(),
+                tree_bounds: TreeBounds {
+                    sapling_initial_tree_size: 0,
+                    sapling_final_tree_size: 0,
+                    orchard_initial_tree_size: 0,
+                    orchard_final_tree_size: 0,
+                    ironwood_initial_tree_size: 0,
+                    ironwood_final_tree_size: 0,
+                },
+            }),
+        );
+        assert!(
+            restarted
+                .sign_dex_offer(&encoded_address, &accepted)
+                .is_err()
+        );
+        assert!(
+            restarted
+                .build_dex_fill(&encoded_buyer, &accepted, &offer)
+                .is_err()
+        );
+        wallet
+            .wallet_transactions
+            .get_mut(&txid)
+            .expect("the accepted intent is recorded")
+            .transparent_coins_mut()
+            .into_iter()
+            .find(|coin| coin.output_id().output_index() == 1)
+            .expect("the accepted intent has an anchor")
+            .set_spending_transaction(Some(TxId::from_bytes([0x78; 32])));
+        assert!(wallet.sign_dex_offer(&encoded_address, &accepted).is_err());
+        wallet.sync_state = SyncState::new_for_test(vec![ScanRange::from_parts(
+            BlockHeight::from_u32(1)..BlockHeight::from_u32(102),
+            ScanPriority::Scanned,
+        )]);
+        assert!(
+            wallet
+                .build_dex_fill(&encoded_buyer, &accepted, &offer)
+                .is_err()
+        );
+    }
 
     const ACCOUNT: zip32::AccountId = zip32::AccountId::ZERO;
     const TIP: u32 = 20;
@@ -640,6 +1571,95 @@ mod tests {
             hex::encode(payload.as_bytes()),
             "4341543201036374657374000000000000000000000000000000000000640000000000000002ff6ae4df120aecacc210375d3ec17bbd4e364884",
         );
+    }
+
+    #[test]
+    fn token_deploy_payload_uses_fixed_supply_version() {
+        let payload = token_deploy_payload("CATE").unwrap();
+        assert_eq!(
+            hex::encode(payload.as_bytes()),
+            "4341543203014341544500000000"
+        );
+        assert!(token_deploy_payload("cate").is_err());
+        assert!(token_deploy_payload("NINECHARS").is_err());
+        assert!(token_deploy_payload("CAFÉ").is_err());
+    }
+
+    #[test]
+    fn typed_devnet_token_records_match_node_candidate_bytes() {
+        let deploy = typed_devnet_deploy_payload("CATE").unwrap();
+        assert_eq!(deploy.as_bytes(), b"CATE:1:D:CAT2:D:CATE");
+        assert_eq!(
+            token_deploy_payload_for_chain(crate::config::ChainType::CatecashDevnet, "CATE")
+                .unwrap(),
+            deploy
+        );
+        let send = typed_devnet_transfer_payload("CATE", "100000000", "0", [0xab; 20]).unwrap();
+        assert_eq!(
+            send.as_bytes(),
+            b"CATE:1:D:CAT2:T:CATE:100000000:0:ABABABABABABABABABABABABABABABABABABABAB"
+        );
+        assert!(send.as_bytes().len() <= MAX_OP_RETURN_BYTES);
+        assert!(typed_devnet_deploy_payload("cate").is_err());
+        assert!(typed_devnet_transfer_payload("CATE", "0", "0", [0xab; 20]).is_err());
+        assert!(typed_devnet_transfer_payload("CATE", "01", "0", [0xab; 20]).is_err());
+        assert!(typed_devnet_transfer_payload("CATE", "1", "00", [0xab; 20]).is_err());
+        let longest = typed_devnet_transfer_payload(
+            "ABCDEFGH",
+            "4200000000000000000",
+            "18446744073709551615",
+            [0xab; 20],
+        )
+        .unwrap();
+        assert_eq!(longest.as_bytes().len(), MAX_TYPED_DEVNET_OP_RETURN_BYTES);
+        assert_eq!(
+            OpReturnData::typed_devnet(vec![b'A'; MAX_TYPED_DEVNET_OP_RETURN_BYTES + 1]),
+            Err(OpReturnDataError::TooLong {
+                len: MAX_TYPED_DEVNET_OP_RETURN_BYTES + 1,
+                max: MAX_TYPED_DEVNET_OP_RETURN_BYTES,
+            })
+        );
+        // The node's 109-byte Devnet policy includes OP_RETURN, PUSHDATA1 and length.
+        assert_eq!(longest.as_bytes().len() + 3, 109);
+        assert_eq!(
+            longest
+                .payload_limit_for(crate::config::ChainType::CatecashDevnet)
+                .unwrap(),
+            106
+        );
+        assert!(
+            longest
+                .payload_limit_for(crate::config::ChainType::CatecashMainnet)
+                .is_err()
+        );
+        let mut builder = zcash_transparent::builder::TransparentBuilder::empty();
+        builder
+            .add_null_data_output_with_limit(longest.as_bytes(), MAX_TYPED_DEVNET_OP_RETURN_BYTES)
+            .unwrap();
+        let script = builder.outputs()[0].script_pubkey().0.0.as_slice();
+        assert_eq!(script.len(), 109);
+        assert_eq!(&script[..3], &[OP_RETURN, OP_PUSHDATA1, 106]);
+        assert_eq!(null_data_payload(script).unwrap(), longest.as_bytes());
+        for chain in [
+            crate::config::ChainType::CatecashMainnet,
+            crate::config::ChainType::CatecashTestnet,
+        ] {
+            assert_eq!(
+                token_deploy_payload_for_chain(chain, "CATE").unwrap(),
+                token_deploy_payload("CATE").unwrap()
+            );
+            assert_eq!(
+                token_transfer_payload_for_chain(chain, "CATE", "1", "0", [0xab; 20]).unwrap(),
+                token_transfer_payload("CATE", "1", "0", [0xab; 20]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn standard_transfer_uses_version_three() {
+        let payload = token_transfer_payload("CATE", "100000000", "0", [7; 20]).unwrap();
+        assert_eq!(&payload.as_bytes()[..14], b"CAT2\x03\x03CATE\0\0\0\0");
+        assert!(token_transfer_payload("CaTe", "1", "0", [7; 20]).is_err());
     }
 
     /// An arbitrary external transparent (P2PKH) recipient address.

@@ -62,6 +62,9 @@ use crate::lightclient::{DEFAULT_REQUEST_TIMEOUT, LightClient};
 use crate::wallet::LightWallet;
 use crate::wallet::error::WalletError;
 use crate::wallet::output::OutputRef;
+use crate::wallet::transparent::DexIntentAcceptance;
+use zl_netutils::TransparentIndexer as _;
+use zl_netutils::lightwallet_protocol::GetAddressUtxosArg;
 
 /// Attestation of one transmitted transaction: the route the bytes
 /// traveled, the endpoint that accepted them, and the transmission's
@@ -79,6 +82,184 @@ pub struct TransmitReport {
     /// Wall-clock time from dispatching the transmission to its delivery
     /// confirmation, retries included.
     pub round_trip: std::time::Duration,
+}
+
+fn verify_dex_prevout(
+    chain: ChainType,
+    coin: &catecash_standing_sale_writer::Coin,
+    transaction: &zl_netutils::lightwallet_protocol::RawTransaction,
+    accepted: Option<(&[u8], u32)>,
+) -> Result<(), WalletError> {
+    let height = u32::try_from(transaction.height)
+        .map_err(|_| WalletError::TransparentBuild("seller funding height is invalid".into()))?;
+    if height == 0 {
+        return Err(WalletError::TransparentBuild(
+            "seller funding is unconfirmed".into(),
+        ));
+    }
+    let mut cursor = std::io::Cursor::new(transaction.data.as_slice());
+    let parsed = zcash_primitives::transaction::Transaction::read(
+        &mut cursor,
+        zcash_protocol::consensus::BranchId::for_height(
+            &chain,
+            zcash_protocol::consensus::BlockHeight::from_u32(height),
+        ),
+    )
+    .map_err(WalletError::TransactionRead)?;
+    if cursor.position() as usize != transaction.data.len() || parsed.txid().as_ref() != &coin.txid
+    {
+        return Err(WalletError::TransparentBuild(
+            "seller funding transaction differs from node".into(),
+        ));
+    }
+    let public = secp256k1::PublicKey::from_slice(&coin.pubkey)
+        .map_err(|_| WalletError::TransparentBuild("invalid seller public key".into()))?;
+    let script: zcash_transparent::address::Script =
+        zcash_transparent::address::TransparentAddress::from_pubkey(&public)
+            .script()
+            .into();
+    let bundle = parsed
+        .transparent_bundle()
+        .ok_or_else(|| WalletError::TransparentBuild("seller funding has no outputs".into()))?;
+    let output = bundle
+        .vout
+        .get(coin.vout as usize)
+        .ok_or_else(|| WalletError::TransparentBuild("seller funding output is missing".into()))?;
+    if *output.script_pubkey() != script || output.value().into_u64() != coin.value_zat {
+        return Err(WalletError::TransparentBuild(
+            "seller funding output differs from offer".into(),
+        ));
+    }
+    if let Some((record, accepted_height)) = accepted {
+        let carrier = bundle.vout.first().and_then(|output| {
+            crate::wallet::transparent::null_data_payload(output.script_pubkey().0.0.as_slice())
+        });
+        if coin.vout != 1 || height != accepted_height || carrier.as_deref() != Some(record) {
+            return Err(WalletError::TransparentBuild(
+                "accepted intent differs from node transaction".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn dex_coin_is_unspent(
+    coin: &catecash_standing_sale_writer::Coin,
+    unspent: &zl_netutils::lightwallet_protocol::GetAddressUtxosReplyList,
+) -> bool {
+    unspent.address_utxos.iter().any(|utxo| {
+        utxo.txid == coin.txid
+            && u32::try_from(utxo.index).ok() == Some(coin.vout)
+            && u64::try_from(utxo.value_zat).ok() == Some(coin.value_zat)
+    })
+}
+
+#[cfg(test)]
+mod dex_prevout_tests {
+    use super::{dex_coin_is_unspent, verify_dex_prevout};
+    use crate::config::ChainType;
+    use catecash_standing_sale_writer::{Coin, build_intent, encode_intent_record};
+    use secp256k1::{PublicKey, SecretKey};
+    use zcash_primitives::transaction::Transaction;
+    use zcash_protocol::consensus::BranchId;
+    use zl_netutils::lightwallet_protocol::{
+        GetAddressUtxosReply, GetAddressUtxosReplyList, RawTransaction,
+    };
+
+    #[test]
+    fn node_prevout_must_match_the_accepted_anchor() {
+        const TIP: u32 = 50;
+        const EXPIRY: u32 = 100;
+        const ANCHOR: u64 = 2_000;
+        const FEE: u64 = 5_000;
+        const FUNDING: u64 = 100_000;
+        let key = SecretKey::from_secret_bytes([7; 32]).expect("the fixed fixture scalar is valid");
+        let pubkey = PublicKey::from_secret_key(&key).serialize().to_vec();
+        let source = Coin {
+            txid: [9; 32],
+            vout: 0,
+            value_zat: FUNDING,
+            pubkey: pubkey.clone(),
+            script_sig: Vec::new(),
+        };
+        let record = encode_intent_record("CAT", "1", "2", "3000", EXPIRY)
+            .expect("the fixed intent terms are valid");
+        let bytes = build_intent(source, &key, record.clone(), TIP, ANCHOR, FEE)
+            .expect("the fixed funding covers the anchor and fee");
+        let transaction = Transaction::read(bytes.as_slice(), BranchId::Catecash)
+            .expect("the signed intent parses");
+        let anchor = Coin {
+            txid: *transaction.txid().as_ref(),
+            vout: 1,
+            value_zat: ANCHOR,
+            pubkey,
+            script_sig: Vec::new(),
+        };
+        let raw = RawTransaction {
+            data: bytes,
+            height: u64::from(TIP),
+        };
+        let unspent = GetAddressUtxosReplyList {
+            address_utxos: vec![GetAddressUtxosReply {
+                address: "seller".into(),
+                txid: anchor.txid.to_vec(),
+                index: 1,
+                script: Vec::new(),
+                value_zat: ANCHOR as i64,
+                height: u64::from(TIP),
+            }],
+        };
+        assert!(dex_coin_is_unspent(&anchor, &unspent));
+        assert!(
+            verify_dex_prevout(
+                ChainType::CatecashDevnet,
+                &anchor,
+                &raw,
+                Some((&record, TIP))
+            )
+            .is_ok()
+        );
+        let mut changed = anchor.clone();
+        changed.value_zat += 1;
+        assert!(!dex_coin_is_unspent(&changed, &unspent));
+        assert!(verify_dex_prevout(ChainType::CatecashDevnet, &changed, &raw, None).is_err());
+        changed = anchor.clone();
+        changed.vout = 0;
+        assert!(
+            verify_dex_prevout(
+                ChainType::CatecashDevnet,
+                &changed,
+                &raw,
+                Some((&record, TIP))
+            )
+            .is_err()
+        );
+        let mut unconfirmed = raw.clone();
+        unconfirmed.height = 0;
+        assert!(
+            verify_dex_prevout(ChainType::CatecashDevnet, &anchor, &unconfirmed, None).is_err()
+        );
+        assert!(
+            verify_dex_prevout(
+                ChainType::CatecashDevnet,
+                &anchor,
+                &raw,
+                Some((&record, TIP + 1))
+            )
+            .is_err()
+        );
+        let mut changed_record = record;
+        changed_record[39] ^= 1;
+        assert!(
+            verify_dex_prevout(
+                ChainType::CatecashDevnet,
+                &anchor,
+                &raw,
+                Some((&changed_record, TIP))
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(feature = "nym")]
@@ -691,13 +872,103 @@ impl LightClient {
         nonce: &str,
         recipient: &str,
     ) -> Result<TxId, LightClientError> {
-        let _sync_guard = self.pause_sync_scoped().ok();
-        let txid = self
-            .wallet()
-            .write()
+        self.send_token_record(|wallet| {
+            wallet.build_token_transfer(source, ticker, amount, nonce, recipient)
+        })
+        .await
+    }
+
+    pub async fn send_token_deploy(
+        &mut self,
+        source: &str,
+        ticker: &str,
+    ) -> Result<TxId, LightClientError> {
+        self.send_token_record(|wallet| wallet.build_token_deploy(source, ticker))
             .await
-            .build_token_transfer(source, ticker, amount, nonce, recipient)
-            .map_err(SendError::OpReturn)?;
+    }
+
+    pub async fn send_dex_intent(
+        &mut self,
+        source: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        price_catemoto: &str,
+        expiry_height: u32,
+        anchor_zat: u64,
+    ) -> Result<TxId, LightClientError> {
+        self.send_token_record(|wallet| {
+            wallet.build_dex_intent(
+                source,
+                ticker,
+                amount,
+                nonce,
+                price_catemoto,
+                expiry_height,
+                anchor_zat,
+            )
+        })
+        .await
+    }
+
+    pub async fn complete_dex_fill(
+        &self,
+        source: &str,
+        accepted: &DexIntentAcceptance,
+        offer: &catecash_standing_sale_writer::SignedIntentOffer,
+    ) -> Result<Vec<u8>, LightClientError> {
+        let (_, indexer) = self.network.connected().ok_or(LightClientError::Offline)?;
+        let mut indexer = indexer.clone();
+        let seller_public = secp256k1::PublicKey::from_slice(&offer.seller[0].pubkey)
+            .map_err(|_| WalletError::TransparentBuild("invalid seller public key".into()))?;
+        let seller_address =
+            zcash_transparent::address::TransparentAddress::from_pubkey(&seller_public);
+        let encoded_seller =
+            pepper_sync::keys::transparent::encode_address(&self.chain_type(), seller_address);
+        let unspent = indexer
+            .get_address_utxos(
+                GetAddressUtxosArg {
+                    addresses: vec![encoded_seller],
+                    start_height: 0,
+                    max_entries: 0,
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .await?;
+        for (position, seller_coin) in offer.seller.iter().enumerate() {
+            if !dex_coin_is_unspent(seller_coin, &unspent) {
+                return Err(WalletError::TransparentBuild(
+                    "seller funding is spent or differs from node".into(),
+                )
+                .into());
+            }
+            let transaction = indexer
+                .get_transaction(
+                    TxFilter {
+                        block: None,
+                        index: 0,
+                        hash: seller_coin.txid.to_vec(),
+                    },
+                    DEFAULT_REQUEST_TIMEOUT,
+                )
+                .await?;
+            let intent =
+                (position == 0).then_some((accepted.record.as_slice(), accepted.accepted_height));
+            verify_dex_prevout(self.chain_type(), seller_coin, &transaction, intent)?;
+        }
+        self.wallet()
+            .read()
+            .await
+            .build_dex_fill(source, accepted, offer)
+            .map_err(Into::into)
+    }
+
+    async fn send_token_record(
+        &mut self,
+        build: impl FnOnce(&mut LightWallet) -> Result<TxId, WalletError>,
+    ) -> Result<TxId, LightClientError> {
+        let _sync_guard = self.pause_sync_scoped().ok();
+        let txid = build(&mut *self.wallet().write().await).map_err(SendError::OpReturn)?;
         self.transmit_transactions(NonEmpty::new(txid)).await?;
         Ok(txid)
     }

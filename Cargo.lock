@@ -1137,6 +1137,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "catecash-standing-sale-writer"
+version = "0.1.0"
+source = "git+https://github.com/catecash/catecash-dex.git?rev=bcab5247283ffca87b590593de2cacf2d4d814cb#bcab5247283ffca87b590593de2cacf2d4d814cb"
+dependencies = [
+ "hex",
+ "secp256k1 0.33.1",
+ "serde",
+ "serde_json",
+ "zcash_primitives",
+ "zcash_protocol",
+ "zcash_script",
+ "zcash_transparent",
+]
+
+[[package]]
 name = "cbc"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11095,6 +11110,7 @@ dependencies = [
  "blake2b_simd",
  "bs58",
  "byteorder",
+ "catecash-standing-sale-writer",
  "chrono",
  "dirs 7.0.0",
  "futures",

@@ -11,7 +11,7 @@ use android_logger::{Config, FilterBuilder};
 #[cfg(target_os = "android")]
 use log::Level;
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::any::Any;
 use std::backtrace::Backtrace;
 use std::cell::RefCell;
@@ -3954,6 +3954,133 @@ pub fn send_cate20_transfer(
                 .map_err(ffi_error)
         })
     })
+}
+
+#[uniffi::export]
+pub fn send_cate20_deploy(source: String, ticker: String) -> Result<String, ZingolibError> {
+    with_initialized_lightclient(|lightclient| {
+        RT.block_on(async move {
+            lightclient
+                .send_token_deploy(&source, &ticker)
+                .await
+                .map(|txid| txid.to_string())
+                .map_err(ffi_error)
+        })
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadyDexIntent {
+    network: String,
+    id: String,
+    txid: String,
+    anchor_vout: u32,
+    seller: String,
+    ticker: String,
+    amount: String,
+    price_catemoto: String,
+    nonce: String,
+    expiry_height: u32,
+    accepted_height: u32,
+    scanned_height: u32,
+    scanned_hash: String,
+    tip: u32,
+    confirmations: u32,
+    intent_activation_height: u32,
+    status: String,
+}
+
+fn accepted_dex_intent(
+    json: &str,
+) -> Result<wallet::transparent::DexIntentAcceptance, ZingolibError> {
+    let intent: ReadyDexIntent = serde_json::from_str(json).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid DEX intent response",
+    ))?;
+    if intent.network != "devnet"
+        || intent.status != "accepted"
+        || intent.anchor_vout != 1
+        || intent.id != format!("{}:1", intent.txid)
+        || intent.accepted_height < intent.intent_activation_height
+        || intent.accepted_height >= intent.expiry_height
+        || intent.tip < intent.scanned_height
+    {
+        return Err(ZingolibError::InvalidInput(
+            "DEX intent is not accepted".into(),
+        ));
+    }
+    wallet::transparent::DexIntentAcceptance::from_relay(
+        &intent.txid,
+        &intent.seller,
+        &intent.ticker,
+        &intent.amount,
+        &intent.nonce,
+        &intent.price_catemoto,
+        intent.expiry_height,
+        intent.accepted_height,
+        intent.scanned_height,
+        &intent.scanned_hash,
+        intent.confirmations,
+    )
+    .map_err(|error| ZingolibError::InvalidInput(error.to_string()))
+}
+
+#[uniffi::export]
+pub fn cate20_dex_sign_offer(
+    source: String,
+    ready_intent_json: String,
+) -> Result<String, ZingolibError> {
+    let accepted = accepted_dex_intent(&ready_intent_json)?;
+    let offer = with_wallet(|wallet| wallet.sign_dex_offer(&source, &accepted))?
+        .map_err(|error| ZingolibError::Wallet(error.to_string()))?;
+    serde_json::to_string(&offer).map_err(in_context(
+        ZingolibError::Wallet,
+        "cannot encode signed DEX offer",
+    ))
+}
+
+#[cfg(test)]
+mod cate20_dex_contract_tests {
+    use super::accepted_dex_intent;
+
+    #[test]
+    fn only_an_accepted_relay_response_reaches_signing() {
+        let txid = "ab".repeat(32);
+        let response = serde_json::json!({
+            "network": "devnet",
+            "id": format!("{txid}:1"),
+            "txid": txid,
+            "anchorVout": 1,
+            "seller": "cd".repeat(20),
+            "ticker": "CAT",
+            "amount": "1",
+            "priceCatemoto": "3000",
+            "nonce": "2",
+            "expiryHeight": 100,
+            "acceptedHeight": 51,
+            "scannedHeight": 60,
+            "scannedHash": "ef".repeat(32),
+            "tip": 60,
+            "confirmations": 10,
+            "intentActivationHeight": 1,
+            "status": "accepted",
+        });
+        let accepted =
+            accepted_dex_intent(&response.to_string()).expect("the relay response is accepted");
+        assert_eq!(accepted.confirmations, 10);
+        assert_eq!(&accepted.record[..7], b"CATS\x02\x01\x01");
+        for (field, bad) in [
+            ("status", serde_json::json!("expired")),
+            ("network", serde_json::json!("mainnet")),
+            ("priceCatemoto", serde_json::json!("03000")),
+            ("anchorVout", serde_json::json!(0)),
+        ] {
+            let mut changed = response.clone();
+            changed[field] = bad;
+            assert!(accepted_dex_intent(&changed.to_string()).is_err());
+        }
+    }
 }
 
 fn swap_key_hex(address: &str) -> Result<String, ZingolibError> {

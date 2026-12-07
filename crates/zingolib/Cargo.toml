@@ -35,6 +35,7 @@ testutils = [
 testnet = ["nym"]
 
 [dependencies]
+catecash-standing-sale-writer = { git = "https://github.com/catecash/catecash-dex.git", rev = "bcab5247283ffca87b590593de2cacf2d4d814cb" }
 bech32 = { workspace = true }
 bs58 = { workspace = true, features = ["check"] }
 bip0039.workspace = true
