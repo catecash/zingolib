@@ -17,6 +17,19 @@ Use the pinned Rust toolchain. Read [AGENTS.md](AGENTS.md), [CONTEXT.md](CONTEXT
 
 A useful prompt is: “In this repository, change [specific behavior] on [network/platform]. Success means [observable result]. Read the local instructions and working tree, break the work into small steps, execute and verify each step, then report the diff and test evidence. Preserve unrelated changes.”
 
+## GitHub project workflow
+
+Use the GitHub project item as the record for a tracked task. Work on one item and one observable outcome at a time.
+
+1. Find the work by listing items assigned to the developer, sorting by priority, showing open items for manual selection, or opening a named item. Show the repository, branch or target, dependencies, status, and acceptance criteria. Ask the developer to select an item when none was named.
+2. Inspect the affected repository and offer feasible solutions with their tradeoffs. Let the developer select or refine the approach. Turn it into small steps with a check and expected result for each step.
+3. Review the plan with the developer. Once approved, record the chosen approach, steps, acceptance criteria, and known risks on the GitHub project item. Keep the item linked to its issue or pull request when available.
+4. Work through the approved steps using the implement, check, and inspect loop above. Make routine implementation decisions and continue when the risk is tolerable. If a step becomes complex or materially risky, write a focused subplan, record it on the project item, and seek a decision only for the part that needs one. Update the plan when findings change.
+5. Verify the acceptance criteria and review the full diff before publishing. Confirm the repository, remote, branch, and exact files to push. Push only the intended changes, then verify the remote branch contains the commit. Record the commit link, checks and results, remaining work, and next action on the project item. Follow the workspace push update rules for Catecash repositories.
+6. Set the item status from the evidence. A push alone does not complete an item. Leave it in review or another appropriate state while CI, review, merge, release, or acceptance criteria remain open.
+
+A project task prompt is: “Show my assigned Catecash project items by priority, or show open items for me to choose. For the selected item, inspect the repository, propose solutions, then draft small verifiable steps for my review. After I approve the plan, record it on the project item, implement and check each step, update the plan for complex or risky work, and link the verified pushed commit and test results. Keep the item status aligned with the remaining acceptance criteria.”
+
 ## Local verification
 
 Run relevant Rust tests and `makers feature-sweep` before a push as required by `AGENTS.md`.
