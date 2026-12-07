@@ -143,6 +143,26 @@ pub enum WalletError {
     /// Building a transparent-only transaction failed.
     #[error("Transparent transaction build failed: {0}")]
     TransparentBuild(String),
+    #[error(transparent)]
+    Dex(#[from] DexSigningError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DexSigningError {
+    #[error("invalid DEX terms")]
+    InvalidTerms,
+    #[error("DEX chain data is stale")]
+    StaleChain,
+    #[error("DEX intent is missing")]
+    IntentMissing,
+    #[error("DEX intent has expired")]
+    IntentExpired,
+    #[error("DEX input is spent or unavailable")]
+    SpentInput,
+    #[error("DEX signature is invalid")]
+    InvalidSignature,
+    #[error("confirmed buyer funds are insufficient")]
+    InsufficientFunds,
 }
 
 /// Price error. Exists only in nym builds: the fetch compiles only with

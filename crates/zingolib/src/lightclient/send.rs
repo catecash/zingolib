@@ -60,7 +60,7 @@ pub(crate) struct TransmitError {
 
 use crate::lightclient::{DEFAULT_REQUEST_TIMEOUT, LightClient};
 use crate::wallet::LightWallet;
-use crate::wallet::error::WalletError;
+use crate::wallet::error::{DexSigningError, WalletError};
 use crate::wallet::output::OutputRef;
 use crate::wallet::transparent::{DexCompletedFill, DexIntentAcceptance};
 use zl_netutils::TransparentIndexer as _;
@@ -93,9 +93,7 @@ fn verify_dex_prevout(
     let height = u32::try_from(transaction.height)
         .map_err(|_| WalletError::TransparentBuild("seller funding height is invalid".into()))?;
     if height == 0 {
-        return Err(WalletError::TransparentBuild(
-            "seller funding is unconfirmed".into(),
-        ));
+        return Err(DexSigningError::StaleChain.into());
     }
     let mut cursor = std::io::Cursor::new(transaction.data.as_slice());
     let parsed = zcash_primitives::transaction::Transaction::read(
@@ -108,9 +106,7 @@ fn verify_dex_prevout(
     .map_err(WalletError::TransactionRead)?;
     if cursor.position() as usize != transaction.data.len() || parsed.txid().as_ref() != &coin.txid
     {
-        return Err(WalletError::TransparentBuild(
-            "seller funding transaction differs from node".into(),
-        ));
+        return Err(DexSigningError::StaleChain.into());
     }
     let public = secp256k1::PublicKey::from_slice(&coin.pubkey)
         .map_err(|_| WalletError::TransparentBuild("invalid seller public key".into()))?;
@@ -135,9 +131,7 @@ fn verify_dex_prevout(
             crate::wallet::transparent::null_data_payload(output.script_pubkey().0.0.as_slice())
         });
         if coin.vout != 1 || height != accepted_height || carrier.as_deref() != Some(record) {
-            return Err(WalletError::TransparentBuild(
-                "accepted intent differs from node transaction".into(),
-            ));
+            return Err(DexSigningError::StaleChain.into());
         }
     }
     Ok(())
@@ -950,10 +944,7 @@ impl LightClient {
             .await?;
         for (position, seller_coin) in offer.seller.iter().enumerate() {
             if !dex_coin_is_unspent(seller_coin, &unspent) {
-                return Err(WalletError::TransparentBuild(
-                    "seller funding is spent or differs from node".into(),
-                )
-                .into());
+                return Err(WalletError::Dex(DexSigningError::SpentInput).into());
             }
             let transaction = indexer
                 .get_transaction(

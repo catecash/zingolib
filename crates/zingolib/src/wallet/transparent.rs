@@ -35,7 +35,7 @@ use pepper_sync::wallet::OutputInterface;
 use pepper_sync::wallet::TransparentCoin;
 
 use super::LightWallet;
-use super::error::{KeyError, WalletError};
+use super::error::{DexSigningError, KeyError, WalletError};
 use crate::wallet::utils;
 
 #[derive(Clone)]
@@ -80,7 +80,7 @@ impl DexIntentAcceptance {
             price_catemoto,
             expiry_height,
         )
-        .map_err(WalletError::TransparentBuild)?;
+        .map_err(|_| DexSigningError::InvalidTerms)?;
         if seller.len() != 40
             || !seller.bytes().all(|byte| byte.is_ascii_hexdigit())
             || scanned_hash.len() != 64
@@ -527,11 +527,11 @@ impl LightWallet {
             price_catemoto,
             expiry_height,
         )
-        .map_err(WalletError::TransparentBuild)?;
+        .map_err(|_| DexSigningError::InvalidTerms)?;
         let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
-        let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
-            WalletError::TransparentBuild("intent source address is outside this wallet".into())
-        })?;
+        let address_id = self
+            .is_transparent_wallet_address(&source)
+            .ok_or(DexSigningError::InvalidTerms)?;
         let target_height = self
             .get_migration_heights()?
             .ok_or(WalletError::NoSyncData)?
@@ -565,11 +565,7 @@ impl LightWallet {
                 coin.value() == required || coin.value() >= required.saturating_add(1_000)
             })
             .min_by_key(|coin| coin.value())
-            .ok_or_else(|| {
-                WalletError::TransparentBuild(
-                    "a confirmed CATE output is needed for the intent".into(),
-                )
-            })?;
+            .ok_or_else(|| WalletError::Dex(DexSigningError::InsufficientFunds))?;
         let secret = self.dex_secret_key(address_id)?;
         let pubkey = secp256k1::PublicKey::from_secret_key(&secret);
         let source_coin = dex_coin(coin, &pubkey.serialize());
@@ -596,9 +592,7 @@ impl LightWallet {
             || accepted.scanned_height > current_height
             || accepted.confirmations != accepted.scanned_height - accepted.accepted_height + 1
         {
-            return Err(WalletError::TransparentBuild(
-                "invalid accepted intent position".into(),
-            ));
+            return Err(DexSigningError::StaleChain.into());
         }
         let expiry = u32::from_be_bytes(
             accepted.record[47..51]
@@ -606,18 +600,14 @@ impl LightWallet {
                 .map_err(|_| WalletError::TransparentBuild("invalid intent expiry".into()))?,
         );
         if current_height >= expiry {
-            return Err(WalletError::TransparentBuild("intent expired".into()));
+            return Err(DexSigningError::IntentExpired.into());
         }
         let scanned_block = self
             .wallet_blocks
             .get(&BlockHeight::from_u32(accepted.scanned_height))
-            .ok_or_else(|| {
-                WalletError::TransparentBuild("relay block is not in the wallet chain".into())
-            })?;
+            .ok_or_else(|| WalletError::Dex(DexSigningError::StaleChain))?;
         if scanned_block.block_hash().to_string() != accepted.scanned_hash {
-            return Err(WalletError::TransparentBuild(
-                "relay block differs from wallet chain".into(),
-            ));
+            return Err(DexSigningError::StaleChain.into());
         }
         Ok(())
     }
@@ -637,13 +627,11 @@ impl LightWallet {
             unreachable!()
         };
         if hex::encode(source_hash) != accepted.seller {
-            return Err(WalletError::TransparentBuild(
-                "relay seller differs from wallet source".into(),
-            ));
+            return Err(DexSigningError::InvalidTerms.into());
         }
-        let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
-            WalletError::TransparentBuild("offer source address is outside this wallet".into())
-        })?;
+        let address_id = self
+            .is_transparent_wallet_address(&source)
+            .ok_or(DexSigningError::InvalidTerms)?;
         let target_height = self
             .get_migration_heights()?
             .ok_or(WalletError::NoSyncData)?
@@ -653,11 +641,9 @@ impl LightWallet {
         let intent = self
             .wallet_transactions
             .get(&accepted.txid)
-            .ok_or(WalletError::TransactionNotFound(accepted.txid))?;
+            .ok_or(DexSigningError::IntentMissing)?;
         if intent.status().get_confirmed_height().map(u32::from) != Some(accepted.accepted_height) {
-            return Err(WalletError::TransparentBuild(
-                "intent confirmation differs from relay".into(),
-            ));
+            return Err(DexSigningError::StaleChain.into());
         }
         let bundle = intent.transaction().transparent_bundle().ok_or_else(|| {
             WalletError::TransparentBuild("intent has no transparent bundle".into())
@@ -679,9 +665,7 @@ impl LightWallet {
             .find(|coin| {
                 coin.output_id().txid() == accepted.txid && coin.output_id().output_index() == 1
             })
-            .ok_or_else(|| {
-                WalletError::TransparentBuild("intent anchor is spent or unavailable".into())
-            })?;
+            .ok_or_else(|| WalletError::Dex(DexSigningError::SpentInput))?;
         if anchor.address() != encoded_source {
             return Err(WalletError::TransparentBuild(
                 "intent anchor belongs to another address".into(),
@@ -693,9 +677,7 @@ impl LightWallet {
             .filter(|coin| coin.output_id() != anchor.output_id())
             .filter(|coin| coin.value() > 0)
             .min_by_key(|coin| coin.value())
-            .ok_or_else(|| {
-                WalletError::TransparentBuild("second seller input is unavailable".into())
-            })?;
+            .ok_or_else(|| WalletError::Dex(DexSigningError::SpentInput))?;
         let secret = self.dex_secret_key(address_id)?;
         let pubkey = secp256k1::PublicKey::from_secret_key(&secret).serialize();
         let display_txid: [u8; 32] = hex::decode(accepted.txid.to_string())
@@ -710,7 +692,7 @@ impl LightWallet {
         )
         .map_err(WalletError::TransparentBuild)?;
         catecash_standing_sale_writer::verify_intent_offer(&offer)
-            .map_err(WalletError::TransparentBuild)?;
+            .map_err(|_| DexSigningError::InvalidSignature)?;
         Ok(offer)
     }
 
@@ -726,40 +708,34 @@ impl LightWallet {
             ));
         }
         catecash_standing_sale_writer::verify_intent_offer(offer)
-            .map_err(WalletError::TransparentBuild)?;
+            .map_err(|_| DexSigningError::InvalidSignature)?;
         let seller_public = secp256k1::PublicKey::from_slice(&offer.seller[0].pubkey)
-            .map_err(|_| WalletError::TransparentBuild("invalid seller public key".into()))?;
+            .map_err(|_| DexSigningError::InvalidSignature)?;
         let TransparentAddress::PublicKeyHash(seller_hash) =
             TransparentAddress::from_pubkey(&seller_public)
         else {
             unreachable!()
         };
         if hex::encode(seller_hash) != accepted.seller {
-            return Err(WalletError::TransparentBuild(
-                "offer seller differs from accepted intent".into(),
-            ));
+            return Err(DexSigningError::InvalidTerms.into());
         }
         let display_txid: [u8; 32] = hex::decode(accepted.txid.to_string())
             .map_err(|e| WalletError::TransparentBuild(format!("intent txid encoding: {e}")))?
             .try_into()
             .map_err(|_| WalletError::TransparentBuild("intent txid length".into()))?;
         if offer.intent_txid != display_txid || offer.intent_record != accepted.record {
-            return Err(WalletError::TransparentBuild(
-                "offer differs from accepted intent".into(),
-            ));
+            return Err(DexSigningError::InvalidTerms.into());
         }
         let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
         let TransparentAddress::PublicKeyHash(buyer_hash) = source else {
             unreachable!()
         };
         if buyer_hash == seller_hash {
-            return Err(WalletError::TransparentBuild(
-                "buyer and seller are the same account".into(),
-            ));
+            return Err(DexSigningError::InvalidTerms.into());
         }
-        let address_id = self.is_transparent_wallet_address(&source).ok_or_else(|| {
-            WalletError::TransparentBuild("buyer source address is outside this wallet".into())
-        })?;
+        let address_id = self
+            .is_transparent_wallet_address(&source)
+            .ok_or(DexSigningError::InvalidTerms)?;
         let target_height = self
             .get_migration_heights()?
             .ok_or(WalletError::NoSyncData)?
@@ -770,7 +746,7 @@ impl LightWallet {
             .payout_zat
             .checked_sub(offer.seller[0].value_zat)
             .and_then(|amount| amount.checked_sub(offer.seller[1].value_zat))
-            .ok_or_else(|| WalletError::TransparentBuild("invalid seller payout".into()))?;
+            .ok_or(DexSigningError::InvalidTerms)?;
         let fee = self
             .dex_fill_fee(&source, &offer.fill_record, target_height)?
             .into_u64();
@@ -783,9 +759,7 @@ impl LightWallet {
             .filter(|coin| coin.address() == encoded_source)
             .filter(|coin| coin.value() == minimum || coin.value() >= minimum.saturating_add(1_000))
             .min_by_key(|coin| coin.value())
-            .ok_or_else(|| {
-                WalletError::TransparentBuild("confirmed buyer funding is unavailable".into())
-            })?;
+            .ok_or_else(|| WalletError::Dex(DexSigningError::InsufficientFunds))?;
         let secret = self.dex_secret_key(address_id)?;
         let pubkey = secp256k1::PublicKey::from_secret_key(&secret).serialize();
         let buyer = dex_coin(coin, &pubkey);
@@ -1611,11 +1585,10 @@ mod tests {
         );
         let mut wrong_signature = offer.clone();
         wrong_signature.seller[0].script_sig[1] ^= 1;
-        assert!(
-            wallet
-                .build_dex_fill(&encoded_buyer, &accepted, &wrong_signature)
-                .is_err()
-        );
+        assert!(matches!(
+            wallet.build_dex_fill(&encoded_buyer, &accepted, &wrong_signature),
+            Err(WalletError::Dex(DexSigningError::InvalidSignature))
+        ));
         let wrong_seller = DexIntentAcceptance {
             seller: "00".repeat(20),
             ..accepted.clone()
@@ -1637,11 +1610,10 @@ mod tests {
             .expect("the buyer funding is recorded")
             .transparent_coins_mut()[0]
             .set_spending_transaction(Some(TxId::from_bytes([0x77; 32])));
-        assert!(
-            wallet
-                .build_dex_fill(&encoded_buyer, &accepted, &offer)
-                .is_err()
-        );
+        assert!(matches!(
+            wallet.build_dex_fill(&encoded_buyer, &accepted, &offer),
+            Err(WalletError::Dex(DexSigningError::InsufficientFunds))
+        ));
         wallet
             .wallet_transactions
             .get_mut(&buyer_funding_txid)
@@ -1652,11 +1624,10 @@ mod tests {
             .wallet_transactions
             .remove(&buyer_funding_txid)
             .expect("the buyer funding is recorded");
-        assert!(
-            wallet
-                .build_dex_fill(&encoded_buyer, &accepted, &offer)
-                .is_err()
-        );
+        assert!(matches!(
+            wallet.build_dex_fill(&encoded_buyer, &accepted, &offer),
+            Err(WalletError::Dex(DexSigningError::InsufficientFunds))
+        ));
         wallet
             .wallet_transactions
             .insert(buyer_funding_txid, buyer_funding_record);
@@ -1664,11 +1635,10 @@ mod tests {
             scanned_hash: "00".repeat(32),
             ..accepted.clone()
         };
-        assert!(
-            wallet
-                .sign_dex_offer(&encoded_address, &wrong_block)
-                .is_err()
-        );
+        assert!(matches!(
+            wallet.sign_dex_offer(&encoded_address, &wrong_block),
+            Err(WalletError::Dex(DexSigningError::StaleChain))
+        ));
         let mut saved = Vec::new();
         let chain = wallet.chain_type();
         wallet

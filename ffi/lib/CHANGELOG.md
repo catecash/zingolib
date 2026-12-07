@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cate20_dex_complete_fill` checks the accepted intent and signed offer against
   the indexer, signs with wallet-owned buyer funds, and returns `{ buyer, rawHex }`
   for DEX submission.
+- DEX signing calls return stable UniFFI error variants for invalid terms, stale
+  chain data, missing or expired intents, spent inputs, invalid signatures, and
+  insufficient confirmed funds.
 - `send_cate20_deploy` signs and broadcasts a Devnet standard token creation from its uppercase ticker.
 - `send_cate20_transfer` signs and broadcasts a Devnet CATE-20 transfer
   from a wallet-owned transparent address and returns its transaction ID.
