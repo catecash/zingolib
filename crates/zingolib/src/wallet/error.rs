@@ -159,8 +159,8 @@ pub enum DexSigningError {
     IntentExpired,
     #[error("DEX input is spent or unavailable")]
     SpentInput,
-    #[error("DEX signature is invalid")]
-    InvalidSignature,
+    #[error("DEX signature is invalid: {0}")]
+    InvalidSignature(String),
     #[error("confirmed buyer funds are insufficient")]
     InsufficientFunds,
 }

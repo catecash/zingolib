@@ -692,7 +692,7 @@ impl LightWallet {
         )
         .map_err(WalletError::TransparentBuild)?;
         catecash_standing_sale_writer::verify_intent_offer(&offer)
-            .map_err(|_| DexSigningError::InvalidSignature)?;
+            .map_err(DexSigningError::InvalidSignature)?;
         Ok(offer)
     }
 
@@ -708,9 +708,9 @@ impl LightWallet {
             ));
         }
         catecash_standing_sale_writer::verify_intent_offer(offer)
-            .map_err(|_| DexSigningError::InvalidSignature)?;
+            .map_err(DexSigningError::InvalidSignature)?;
         let seller_public = secp256k1::PublicKey::from_slice(&offer.seller[0].pubkey)
-            .map_err(|_| DexSigningError::InvalidSignature)?;
+            .map_err(|error| DexSigningError::InvalidSignature(error.to_string()))?;
         let TransparentAddress::PublicKeyHash(seller_hash) =
             TransparentAddress::from_pubkey(&seller_public)
         else {
@@ -1587,7 +1587,7 @@ mod tests {
         wrong_signature.seller[0].script_sig[1] ^= 1;
         assert!(matches!(
             wallet.build_dex_fill(&encoded_buyer, &accepted, &wrong_signature),
-            Err(WalletError::Dex(DexSigningError::InvalidSignature))
+            Err(WalletError::Dex(DexSigningError::InvalidSignature(_)))
         ));
         let wrong_seller = DexIntentAcceptance {
             seller: "00".repeat(20),

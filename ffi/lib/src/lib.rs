@@ -153,7 +153,9 @@ fn dex_wallet_error(error: WalletError) -> ZingolibError {
         WalletError::Dex(DexSigningError::IntentMissing) => ZingolibError::DexIntentMissing,
         WalletError::Dex(DexSigningError::IntentExpired) => ZingolibError::DexIntentExpired,
         WalletError::Dex(DexSigningError::SpentInput) => ZingolibError::DexSpentInput,
-        WalletError::Dex(DexSigningError::InvalidSignature) => ZingolibError::DexInvalidSignature,
+        WalletError::Dex(DexSigningError::InvalidSignature(_)) => {
+            ZingolibError::DexInvalidSignature
+        }
         WalletError::Dex(DexSigningError::InsufficientFunds) => ZingolibError::DexInsufficientFunds,
         other => ZingolibError::Wallet(other.to_string()),
     }
@@ -4189,9 +4191,10 @@ mod cate20_dex_contract_tests {
             (DexSigningError::SpentInput, |error| {
                 matches!(error, ZingolibError::DexSpentInput)
             }),
-            (DexSigningError::InvalidSignature, |error| {
-                matches!(error, ZingolibError::DexInvalidSignature)
-            }),
+            (
+                DexSigningError::InvalidSignature("bad signature".into()),
+                |error| matches!(error, ZingolibError::DexInvalidSignature),
+            ),
             (DexSigningError::InsufficientFunds, |error| {
                 matches!(error, ZingolibError::DexInsufficientFunds)
             }),
