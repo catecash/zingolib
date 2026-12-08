@@ -56,6 +56,14 @@ pub struct DexCompletedFill {
     pub raw_hex: String,
 }
 
+pub struct DexIntentPreview {
+    pub raw: Vec<u8>,
+    pub fee_zat: u64,
+    pub anchor_zat: u64,
+    pub funding: DexCoin,
+    pub change_zat: u64,
+}
+
 impl DexIntentAcceptance {
     #[allow(clippy::too_many_arguments)]
     pub fn from_relay(
@@ -111,6 +119,42 @@ fn dex_coin(coin: &TransparentCoin, pubkey: &[u8]) -> DexCoin {
         pubkey: pubkey.to_vec(),
         script_sig: Vec::new(),
     }
+}
+
+fn verify_signed_dex_intent(
+    raw: &[u8],
+    record: &[u8],
+    seller: &TransparentAddress,
+    anchor_zat: u64,
+    funding: &DexCoin,
+    fee_zat: u64,
+    change_zat: u64,
+) -> Result<(), WalletError> {
+    let transaction = Transaction::read(raw, BranchId::Catecash)
+        .map_err(|_| WalletError::TransparentBuild("invalid signed intent".into()))?;
+    let bundle = transaction
+        .transparent_bundle()
+        .ok_or_else(|| WalletError::TransparentBuild("missing intent outputs".into()))?;
+    let expected_outputs = if change_zat == 0 { 2 } else { 3 };
+    let input = OutPoint::new(funding.txid, funding.vout);
+    let seller_script: zcash_transparent::address::Script = seller.script().into();
+    if bundle.vin.len() != 1
+        || bundle.vin[0].prevout() != &input
+        || bundle.vout.len() != expected_outputs
+        || null_data_payload(bundle.vout[0].script_pubkey().0.0.as_slice()).as_deref()
+            != Some(record)
+        || bundle.vout[1].value().into_u64() != anchor_zat
+        || *bundle.vout[1].script_pubkey() != seller_script
+        || (change_zat > 0 && bundle.vout[2].value().into_u64() != change_zat)
+        || bundle.vout.iter().try_fold(0_u64, |sum, output| {
+            sum.checked_add(output.value().into_u64())
+        }) != funding.value_zat.checked_sub(fee_zat)
+    {
+        return Err(WalletError::TransparentBuild(
+            "signed intent terms or outputs changed".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The maximum size, in bytes, of an OP_RETURN payload that relays on the
@@ -471,7 +515,7 @@ impl LightWallet {
         expiry_height: u32,
         anchor_zat: u64,
     ) -> Result<TxId, WalletError> {
-        let (raw, target_height) = self.dex_intent_raw(
+        let (preview, target_height) = self.dex_intent_raw(
             encoded_source,
             ticker,
             amount,
@@ -480,7 +524,7 @@ impl LightWallet {
             expiry_height,
             anchor_zat,
         )?;
-        self.record_transparent_transaction(&raw, target_height)
+        self.record_transparent_transaction(&preview.raw, target_height)
     }
 
     pub fn build_dex_intent_raw(
@@ -493,7 +537,7 @@ impl LightWallet {
         expiry_height: u32,
         anchor_zat: u64,
     ) -> Result<String, WalletError> {
-        let (raw, _) = self.dex_intent_raw(
+        let preview = self.preview_dex_intent(
             encoded_source,
             ticker,
             amount,
@@ -502,7 +546,29 @@ impl LightWallet {
             expiry_height,
             anchor_zat,
         )?;
-        Ok(hex::encode(raw))
+        Ok(hex::encode(preview.raw))
+    }
+
+    pub fn preview_dex_intent(
+        &self,
+        encoded_source: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        price_catemoto: &str,
+        expiry_height: u32,
+        anchor_zat: u64,
+    ) -> Result<DexIntentPreview, WalletError> {
+        self.dex_intent_raw(
+            encoded_source,
+            ticker,
+            amount,
+            nonce,
+            price_catemoto,
+            expiry_height,
+            anchor_zat,
+        )
+        .map(|(preview, _)| preview)
     }
 
     fn dex_intent_raw(
@@ -514,7 +580,7 @@ impl LightWallet {
         price_catemoto: &str,
         expiry_height: u32,
         anchor_zat: u64,
-    ) -> Result<(Vec<u8>, BlockHeight), WalletError> {
+    ) -> Result<(DexIntentPreview, BlockHeight), WalletError> {
         if self.chain_type != crate::config::ChainType::CatecashDevnet {
             return Err(WalletError::TransparentBuild(
                 "DEX intent requires Catecash Devnet".into(),
@@ -570,15 +636,37 @@ impl LightWallet {
         let pubkey = secp256k1::PublicKey::from_secret_key(&secret);
         let source_coin = dex_coin(coin, &pubkey.serialize());
         let raw = build_intent(
-            source_coin,
+            source_coin.clone(),
             &secret,
-            record,
+            record.clone(),
             tip_height,
             anchor_zat,
             fee_zat,
         )
         .map_err(WalletError::TransparentBuild)?;
-        Ok((raw, target_height))
+        let change = source_coin
+            .value_zat
+            .checked_sub(required)
+            .ok_or_else(|| WalletError::TransparentBuild("intent funding shortfall".into()))?;
+        verify_signed_dex_intent(
+            &raw,
+            &record,
+            &source,
+            anchor_zat,
+            &source_coin,
+            fee_zat,
+            change,
+        )?;
+        Ok((
+            DexIntentPreview {
+                raw,
+                fee_zat,
+                anchor_zat,
+                funding: source_coin,
+                change_zat: change,
+            },
+            target_height,
+        ))
     }
 
     fn verify_dex_acceptance(
@@ -1195,6 +1283,144 @@ mod tests {
     use super::*;
     use crate::testutils::synthetic_wallet::SyntheticWalletBuilder;
     use crate::wallet::LightWallet;
+
+    const PREVIEW_TIP_HEIGHT: u32 = 50;
+    const PREVIEW_EXPIRY_HEIGHT: u32 = 100;
+    const PREVIEW_ANCHOR_ZAT: u64 = 2_000;
+    const PREVIEW_FEE_ZAT: u64 = 5_000;
+    const PREVIEW_FUNDING_ZAT: u64 = 100_000;
+
+    struct PreviewFixture {
+        raw: Vec<u8>,
+        record: Vec<u8>,
+        seller: TransparentAddress,
+        funding: DexCoin,
+        change: u64,
+    }
+
+    impl PreviewFixture {
+        fn new() -> Self {
+            let secret = secp256k1::SecretKey::from_secret_bytes([4; 32])
+                .expect("the fixture scalar is valid");
+            let pubkey = secp256k1::PublicKey::from_secret_key(&secret);
+            let seller = TransparentAddress::from_pubkey(&pubkey);
+            let funding = DexCoin {
+                txid: [7; 32],
+                vout: 0,
+                value_zat: PREVIEW_FUNDING_ZAT,
+                pubkey: pubkey.serialize().to_vec(),
+                script_sig: Vec::new(),
+            };
+            let record = catecash_standing_sale_writer::encode_intent_record(
+                "CAT",
+                "1",
+                "2",
+                "3000",
+                PREVIEW_EXPIRY_HEIGHT,
+            )
+            .expect("the fixture terms encode");
+            let raw = build_intent(
+                funding.clone(),
+                &secret,
+                record.clone(),
+                PREVIEW_TIP_HEIGHT,
+                PREVIEW_ANCHOR_ZAT,
+                PREVIEW_FEE_ZAT,
+            )
+            .expect("the fixture intent signs");
+            Self {
+                raw,
+                record,
+                seller,
+                funding,
+                change: PREVIEW_FUNDING_ZAT - PREVIEW_ANCHOR_ZAT - PREVIEW_FEE_ZAT,
+            }
+        }
+
+        fn verify(
+            &self,
+            raw: &[u8],
+            record: &[u8],
+            seller: &TransparentAddress,
+            anchor_zat: u64,
+        ) -> Result<(), WalletError> {
+            verify_signed_dex_intent(
+                raw,
+                record,
+                seller,
+                anchor_zat,
+                &self.funding,
+                PREVIEW_FEE_ZAT,
+                self.change,
+            )
+        }
+    }
+
+    #[test]
+    fn preview_rejects_each_mismatched_review_term() {
+        let fixture = PreviewFixture::new();
+        assert!(
+            fixture
+                .verify(
+                    &fixture.raw,
+                    &fixture.record,
+                    &fixture.seller,
+                    PREVIEW_ANCHOR_ZAT
+                )
+                .is_ok()
+        );
+        for (ticker, amount, nonce, price, expiry) in [
+            ("DOG", "1", "2", "3000", PREVIEW_EXPIRY_HEIGHT),
+            ("CAT", "2", "2", "3000", PREVIEW_EXPIRY_HEIGHT),
+            ("CAT", "1", "3", "3000", PREVIEW_EXPIRY_HEIGHT),
+            ("CAT", "1", "2", "3001", PREVIEW_EXPIRY_HEIGHT),
+            ("CAT", "1", "2", "3000", PREVIEW_EXPIRY_HEIGHT + 1),
+        ] {
+            let reviewed = catecash_standing_sale_writer::encode_intent_record(
+                ticker, amount, nonce, price, expiry,
+            )
+            .expect("the changed terms encode");
+            assert!(
+                fixture
+                    .verify(&fixture.raw, &reviewed, &fixture.seller, PREVIEW_ANCHOR_ZAT)
+                    .is_err()
+            );
+        }
+        assert!(
+            fixture
+                .verify(&[], &fixture.record, &fixture.seller, PREVIEW_ANCHOR_ZAT)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn preview_rejects_changed_anchor_value_and_recipient() {
+        let fixture = PreviewFixture::new();
+        assert!(
+            fixture
+                .verify(
+                    &fixture.raw,
+                    &fixture.record,
+                    &fixture.seller,
+                    PREVIEW_ANCHOR_ZAT + 1
+                )
+                .is_err()
+        );
+        let other = secp256k1::SecretKey::from_secret_bytes([5; 32])
+            .expect("the other fixture scalar is valid");
+        let other_seller =
+            TransparentAddress::from_pubkey(&secp256k1::PublicKey::from_secret_key(&other));
+        assert!(
+            fixture
+                .verify(
+                    &fixture.raw,
+                    &fixture.record,
+                    &other_seller,
+                    PREVIEW_ANCHOR_ZAT
+                )
+                .is_err()
+        );
+    }
 
     #[test]
     fn wallet_intent_uses_the_dex_carrier_and_anchor_positions() {

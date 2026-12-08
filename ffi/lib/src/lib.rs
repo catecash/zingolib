@@ -724,6 +724,175 @@ pub struct SyncSettings {
     pub min_confirmations: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Cate20DexIntentPreview {
+    pub raw_hex: String,
+    pub seller: String,
+    pub ticker: String,
+    pub amount: String,
+    pub nonce: String,
+    pub price_catemoto: String,
+    pub fee_catemoto: String,
+    pub anchor_catemoto: String,
+    pub required_catemoto: String,
+    pub funding_txid: String,
+    pub funding_vout: u32,
+    pub funding_catemoto: String,
+    pub change_catemoto: String,
+    pub expiry_height: u32,
+    pub anchor_vout: u32,
+}
+
+impl Cate20DexIntentPreview {
+    pub fn from_parts(
+        raw_hex: String,
+        seller: String,
+        ticker: String,
+        amount: String,
+        nonce: String,
+        price_catemoto: String,
+        fee_catemoto: String,
+        anchor_catemoto: String,
+        funding_txid: String,
+        funding_vout: u32,
+        funding_catemoto: String,
+        change_catemoto: String,
+        expiry_height: u32,
+    ) -> Result<Self, ZingolibError> {
+        fn decimal<T: std::str::FromStr>(text: &str) -> Result<T, ZingolibError> {
+            if text.is_empty()
+                || (text.len() > 1 && text.starts_with('0'))
+                || !text.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(ZingolibError::DexInvalidTerms);
+            }
+            text.parse().map_err(|_| ZingolibError::DexInvalidTerms)
+        }
+
+        let token_amount: u128 = decimal(&amount)?;
+        let token_nonce: u64 = decimal(&nonce)?;
+        let price: u64 = decimal(&price_catemoto)?;
+        let fee: u64 = decimal(&fee_catemoto)?;
+        let anchor: u64 = decimal(&anchor_catemoto)?;
+        let funding: u64 = decimal(&funding_catemoto)?;
+        let change: u64 = decimal(&change_catemoto)?;
+        let required = anchor
+            .checked_add(fee)
+            .ok_or(ZingolibError::DexInvalidTerms)?;
+        if token_amount == 0
+            || price == 0
+            || seller.is_empty()
+            || ticker.is_empty()
+            || ticker.len() > 8
+            || !ticker.bytes().all(|byte| byte.is_ascii_uppercase())
+            || fee == 0
+            || anchor < 1_000
+            || funding
+                != required
+                    .checked_add(change)
+                    .ok_or(ZingolibError::DexInvalidTerms)?
+            || expiry_height == 0
+            || raw_hex.is_empty()
+            || raw_hex.len() % 2 != 0
+            || !raw_hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || funding_txid.len() != 64
+            || !funding_txid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(ZingolibError::DexInvalidTerms);
+        }
+        Ok(Self {
+            raw_hex,
+            seller,
+            ticker,
+            amount: token_amount.to_string(),
+            nonce: token_nonce.to_string(),
+            price_catemoto: price.to_string(),
+            fee_catemoto: fee.to_string(),
+            anchor_catemoto: anchor.to_string(),
+            required_catemoto: required.to_string(),
+            funding_txid,
+            funding_vout,
+            funding_catemoto: funding.to_string(),
+            change_catemoto: change.to_string(),
+            expiry_height,
+            anchor_vout: 1,
+        })
+    }
+}
+
+#[cfg(test)]
+mod cate20_dex_intent_preview_tests {
+    use super::*;
+
+    fn preview(
+        price: &str,
+        fee: &str,
+        anchor: &str,
+        funding: &str,
+        change: &str,
+    ) -> Result<Cate20DexIntentPreview, ZingolibError> {
+        Cate20DexIntentPreview::from_parts(
+            "00".into(),
+            "seller-address".into(),
+            "CAT".into(),
+            "1".into(),
+            "2".into(),
+            price.into(),
+            fee.into(),
+            anchor.into(),
+            "ab".repeat(32),
+            0,
+            funding.into(),
+            change.into(),
+            100,
+        )
+    }
+
+    #[test]
+    fn preserves_catemoto_above_javascript_safe_integer() -> Result<(), ZingolibError> {
+        let funding = 9_007_199_254_740_993_u64;
+        let change = funding - 3_000;
+        let quote = preview(
+            "9007199254740993",
+            "1000",
+            "2000",
+            &funding.to_string(),
+            &change.to_string(),
+        )?;
+        assert_eq!(quote.price_catemoto, "9007199254740993");
+        assert_eq!(quote.funding_catemoto, funding.to_string());
+        assert_eq!(quote.change_catemoto, change.to_string());
+        assert_eq!(quote.required_catemoto, "3000");
+        assert_eq!(quote.anchor_vout, 1);
+        assert_eq!(quote.expiry_height, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_the_u64_boundary_and_rejects_overflow() -> Result<(), ZingolibError> {
+        let funding = u64::MAX;
+        let quote = preview(
+            "1",
+            "1000",
+            "1000",
+            &funding.to_string(),
+            &(funding - 2_000).to_string(),
+        )?;
+        assert_eq!(quote.funding_catemoto, funding.to_string());
+        assert!(preview("1", "1", &funding.to_string(), &funding.to_string(), "0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_decimal_amounts() {
+        for bad in ["", "01", "1.5", "-1", "18446744073709551616"] {
+            assert!(preview("1", bad, "2000", "3000", "0").is_err());
+        }
+        assert!(preview("0", "1000", "2000", "3000", "0").is_err());
+        assert!(preview("1", "1000", "2000", "3001", "0").is_err());
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum IndexerChoice {
     Offline,
@@ -4000,6 +4169,20 @@ pub fn send_cate20_deploy(source: String, ticker: String) -> Result<String, Zing
     })
 }
 
+fn dex_anchor_catemoto(anchor_catemoto: &str) -> Result<u64, ZingolibError> {
+    if !anchor_catemoto
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+        || !anchor_catemoto.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ZingolibError::DexInvalidTerms);
+    }
+    anchor_catemoto
+        .parse::<u64>()
+        .map_err(|_| ZingolibError::DexInvalidTerms)
+}
+
 #[uniffi::export]
 pub fn cate20_dex_build_intent(
     source: String,
@@ -4010,17 +4193,7 @@ pub fn cate20_dex_build_intent(
     expiry_height: u32,
     anchor_catemoto: String,
 ) -> Result<String, ZingolibError> {
-    if !anchor_catemoto
-        .as_bytes()
-        .first()
-        .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
-        || !anchor_catemoto.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(ZingolibError::DexInvalidTerms);
-    }
-    let anchor = anchor_catemoto
-        .parse::<u64>()
-        .map_err(|_| ZingolibError::DexInvalidTerms)?;
+    let anchor = dex_anchor_catemoto(&anchor_catemoto)?;
     with_initialized_lightclient_read(|lightclient| {
         RT.block_on(async {
             lightclient
@@ -4037,6 +4210,52 @@ pub fn cate20_dex_build_intent(
                     anchor,
                 )
                 .map_err(dex_wallet_error)
+        })
+    })
+}
+
+#[uniffi::export]
+pub fn cate20_dex_preview_intent(
+    source: String,
+    ticker: String,
+    amount: String,
+    nonce: String,
+    price_catemoto: String,
+    expiry_height: u32,
+    anchor_catemoto: String,
+) -> Result<Cate20DexIntentPreview, ZingolibError> {
+    let anchor = dex_anchor_catemoto(&anchor_catemoto)?;
+    with_initialized_lightclient_read(|lightclient| {
+        RT.block_on(async {
+            let preview = lightclient
+                .wallet()
+                .read()
+                .await
+                .preview_dex_intent(
+                    &source,
+                    &ticker,
+                    &amount,
+                    &nonce,
+                    &price_catemoto,
+                    expiry_height,
+                    anchor,
+                )
+                .map_err(dex_wallet_error)?;
+            Cate20DexIntentPreview::from_parts(
+                hex::encode(preview.raw),
+                source,
+                ticker,
+                amount,
+                nonce,
+                price_catemoto,
+                preview.fee_zat.to_string(),
+                preview.anchor_zat.to_string(),
+                zcash_protocol::TxId::from_bytes(preview.funding.txid).to_string(),
+                preview.funding.vout,
+                preview.funding.value_zat.to_string(),
+                preview.change_zat.to_string(),
+                expiry_height,
+            )
         })
     })
 }
