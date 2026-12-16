@@ -316,7 +316,7 @@ async fn run() -> Result<(), String> {
         .complete_dex_fill(&buyer_address, &accepted, &offer)
         .await
         .map_err(|error| error.to_string())?;
-    let submission = serde_json::to_value(fill).map_err(|error| error.to_string())?;
+    let submission = json!({ "buyer": fill.buyer, "rawHex": fill.raw_hex });
     let mut result = None;
     for _ in 0..40 {
         match request(&format!("/dex/offers/{txid}/fill"), Some(&submission)) {

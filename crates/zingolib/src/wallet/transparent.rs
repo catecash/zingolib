@@ -50,9 +50,13 @@ pub struct DexIntentAcceptance {
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DexCompletedFill {
+    pub txid: String,
+    pub fee_catemoto: String,
+    pub required_catemoto: String,
+    pub change_catemoto: String,
     pub buyer: DexCoin,
-    #[serde(rename = "rawHex")]
     pub raw_hex: String,
 }
 
@@ -815,7 +819,7 @@ impl LightWallet {
         if accepted.record.len() != 51
             || accepted.accepted_height == 0
             || accepted.accepted_height > accepted.scanned_height
-            || accepted.scanned_height > current_height
+            || accepted.scanned_height != current_height
             || accepted.confirmations != accepted.scanned_height - accepted.accepted_height + 1
         {
             return Err(DexSigningError::StaleChain.into());
@@ -836,6 +840,32 @@ impl LightWallet {
             return Err(DexSigningError::StaleChain.into());
         }
         Ok(())
+    }
+
+    fn confirmed_dex_coin(
+        &self,
+        coin: &TransparentCoin,
+        target_height: BlockHeight,
+        script: &zcash_transparent::address::Script,
+    ) -> bool {
+        let parent = self.output_transaction(coin);
+        parent
+            .status()
+            .get_confirmed_height()
+            .is_some_and(|h| h < target_height)
+            && parent
+                .transaction()
+                .transparent_bundle()
+                .is_some_and(|outputs| {
+                    !outputs.is_coinbase()
+                        && outputs
+                            .vout
+                            .get(coin.output_id().output_index() as usize)
+                            .is_some_and(|out| {
+                                *out.script_pubkey() == *script
+                                    && out.value().into_u64() == coin.value()
+                            })
+                })
     }
 
     pub fn sign_dex_offer(
@@ -865,9 +895,6 @@ impl LightWallet {
             .0;
         let current_height = u32::from(target_height).saturating_sub(1);
         self.verify_dex_acceptance(accepted, current_height)?;
-        if current_height != accepted.scanned_height {
-            return Err(DexSigningError::StaleChain.into());
-        }
         let intent = self
             .wallet_transactions
             .get(&accepted.txid)
@@ -907,26 +934,7 @@ impl LightWallet {
             .into_iter()
             .filter(|coin| coin.address() == encoded_source)
             .filter(|coin| coin.output_id() != anchor.output_id())
-            .filter(|coin| {
-                let parent = self.output_transaction(*coin);
-                parent
-                    .status()
-                    .get_confirmed_height()
-                    .is_some_and(|h| h < target_height)
-                    && parent
-                        .transaction()
-                        .transparent_bundle()
-                        .is_some_and(|outputs| {
-                            !outputs.is_coinbase()
-                                && outputs
-                                    .vout
-                                    .get(coin.output_id().output_index() as usize)
-                                    .is_some_and(|out| {
-                                        *out.script_pubkey() == script
-                                            && out.value().into_u64() == coin.value()
-                                    })
-                        })
-            })
+            .filter(|coin| self.confirmed_dex_coin(coin, target_height, &script))
             .filter(|coin| coin.value() > 0)
             .min_by_key(|coin| coin.value())
             .ok_or_else(|| WalletError::Dex(DexSigningError::SpentInput))?;
@@ -1020,10 +1028,12 @@ impl LightWallet {
         let minimum = price
             .checked_add(fee)
             .ok_or_else(|| WalletError::TransparentBuild("buyer funding amount overflow".into()))?;
+        let script = source.script().into();
         let coin = self
             .spendable_transparent_coins(target_height, false, false)
             .into_iter()
             .filter(|coin| coin.address() == encoded_source)
+            .filter(|coin| self.confirmed_dex_coin(coin, target_height, &script))
             .filter(|coin| coin.value() == minimum || coin.value() >= minimum.saturating_add(1_000))
             .min_by_key(|coin| coin.value())
             .ok_or_else(|| WalletError::Dex(DexSigningError::InsufficientFunds))?;
@@ -1035,7 +1045,21 @@ impl LightWallet {
                 .map_err(WalletError::TransparentBuild)?;
         catecash_standing_sale_writer::verify_intent_fill(offer, &buyer, &raw)
             .map_err(WalletError::TransparentBuild)?;
+        let transaction = Transaction::read(raw.as_slice(), BranchId::Catecash)
+            .map_err(|_| DexSigningError::InvalidTerms)?;
+        let outputs = &transaction
+            .transparent_bundle()
+            .ok_or(DexSigningError::InvalidTerms)?
+            .vout;
+        let change = outputs.get(2).map_or(0, |output| output.value().into_u64());
+        if buyer.value_zat.checked_sub(change) != Some(minimum) {
+            return Err(DexSigningError::InvalidTerms.into());
+        }
         Ok(DexCompletedFill {
+            txid: transaction.txid().to_string(),
+            fee_catemoto: fee.to_string(),
+            required_catemoto: minimum.to_string(),
+            change_catemoto: change.to_string(),
             buyer,
             raw_hex: hex::encode(raw),
         })
@@ -2112,6 +2136,20 @@ mod tests {
         let submission = serde_json::to_value(&fill).expect("the DEX request serializes");
         assert_eq!(submission["buyer"]["vout"], expected_buyer.vout);
         assert_eq!(submission["rawHex"], fill.raw_hex);
+        let price = offer.payout_zat - offer.seller[0].value_zat - offer.seller[1].value_zat;
+        assert_eq!(custom_fee_fill.fee_catemoto, "10000");
+        assert_eq!(
+            custom_fee_fill.required_catemoto,
+            (price + 10_000).to_string()
+        );
+        assert_eq!(
+            custom_fee_fill.change_catemoto,
+            (expected_buyer.value_zat - price - 10_000).to_string()
+        );
+        assert_eq!(submission["txid"], fill.txid);
+        assert_eq!(submission["feeCatemoto"], fill.fee_catemoto);
+        assert_eq!(submission["requiredCatemoto"], fill.required_catemoto);
+        assert_eq!(submission["changeCatemoto"], fill.change_catemoto);
         if let Ok(path) = std::env::var("CATE20_COMPLETED_FILL_FIXTURE") {
             std::fs::write(
                 path,
@@ -2139,6 +2177,7 @@ mod tests {
             .expect("the first fill parses");
         let competing_transaction = Transaction::read(competing_raw.as_slice(), BranchId::Catecash)
             .expect("the competing fill parses");
+        assert_eq!(fill.txid, first_transaction.txid().to_string());
         assert_ne!(first_transaction.txid(), competing_transaction.txid());
         assert_eq!(
             first_transaction

@@ -20,8 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cate20_dex_sign_offer` requires the saved decimal `reviewedAnchorCatemoto`
   alongside the accepted Devnet intent and signs the verified seller inputs with wallet-owned keys.
 - `cate20_dex_complete_fill` checks the accepted intent and signed offer against
-  the indexer, signs with wallet-owned buyer funds, and returns `{ buyer, rawHex }`
-  for DEX submission.
+  the indexer and signs with wallet-owned buyer funds. The result includes
+  `txid`, `feeCatemoto`, `requiredCatemoto` and `changeCatemoto` for review.
+  Only `buyer` and `rawHex` go to the DEX.
 - DEX signing calls return stable UniFFI error variants for invalid terms, stale
   chain data, missing or expired intents, spent inputs, invalid signatures, and
   insufficient confirmed funds.

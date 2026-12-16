@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `dex_intent_txid` identifies the signed transaction before broadcast.
   Seller signing verifies the reviewed anchor amount, both confirmed inputs,
   and the current relay block before expiry. Buyer completion checks the
-  seller account hash against the accepted intent. Signing errors for stale
+  seller account hash against the accepted intent and selects a confirmed
+  buyer output. The signed fill includes its transaction ID and decimal
+  strings for the fee, total buyer cost and change. Signing errors for stale
   chain data, expired intents, spent inputs, invalid signatures, and
   insufficient confirmed funds have typed variants.
 - Devnet CATE-20 standard deployments use uppercase ASCII tickers, eight fixed decimals, and assign 42 billion displayed tokens to the creator.
