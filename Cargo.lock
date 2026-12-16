@@ -1092,31 +1092,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "catecash-browser-engine"
-version = "0.1.0"
-dependencies = [
- "bs58",
- "hex",
- "incrementalmerkletree",
- "jubjub",
- "orchard",
- "rand 0.10.2",
- "rand_chacha 0.10.0",
- "sapling-crypto",
- "secp256k1 0.33.1",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "zcash_address",
- "zcash_note_encryption",
- "zcash_primitives",
- "zcash_protocol",
- "zcash_script",
- "zcash_transparent",
- "zip32",
-]
-
-[[package]]
 name = "catecash-miner-transfer"
 version = "0.1.0"
 dependencies = [
@@ -11195,7 +11170,6 @@ name = "zingolib-ffi"
 version = "2.0.0"
 dependencies = [
  "android_logger 0.11.3",
- "catecash-browser-engine",
  "hex",
  "http 1.5.0",
  "json",
