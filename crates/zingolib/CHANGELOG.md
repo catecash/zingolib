@@ -179,6 +179,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names it through `zingolib` or `zl-common`.
 
 ### Fixed
+- Catecash totals now include every unspent catemoto, even in small confirmed
+  or pending outputs. Mining reward maturity and spend selection still apply.
 - Catecash wallets whose shielded balance exceeds 21 million CATE can
   calculate spendable funds. Note selection keeps each send within the
   transaction amount limit and leaves the remaining notes for later sends.

@@ -193,18 +193,16 @@ impl LightWallet {
         &self,
         account_id: zip32::AccountId,
     ) -> Result<(Option<u128>, Option<u128>, Option<u128>), BalanceError> {
+        // Display every held catemoto. Spend selection applies its own fee policy.
         let confirmed = self.get_filtered_balance_wide::<Op, _>(
-            |output, transaction| {
-                Op::value(output) > MARGINAL_FEE.into_u64()
-                    && transaction.status().is_confirmed()
+            |_, transaction| {
+                transaction.status().is_confirmed()
                     && self.is_transparent_output_mature::<Op>(transaction)
             },
             account_id,
         );
         let unconfirmed = self.get_filtered_balance_wide::<Op, _>(
-            |output, transaction| {
-                Op::value(output) > MARGINAL_FEE.into_u64() && transaction.status().is_pending()
-            },
+            |_, transaction| transaction.status().is_pending(),
             account_id,
         );
         match (confirmed, unconfirmed) {
@@ -664,6 +662,55 @@ mod test {
                 .shielded_spendable_balance_wide(zip32::AccountId::ZERO, false)
                 .expect("the synthetic wallet has scanned spendable notes"),
             u128::from(note) * 2
+        );
+    }
+
+    #[test]
+    fn catecash_display_counts_small_unspent_outputs_by_confirmation_status() {
+        use super::{OutputInterface, TransactionRecord, TransparentCoin};
+        use zcash_primitives::transaction::TxId;
+        use zl_common::status::ConfirmationStatus;
+
+        let mut wallet =
+            SyntheticWalletBuilder::new(zingo_test_vectors::seeds::HOSPITAL_MUSEUM_SEED)
+                .tip(20)
+                .transparent_coin(1)
+                .transparent_coin(1_000)
+                .transparent_coin(2_000)
+                .transparent_coin(5_000)
+                .build();
+        for tx in wallet.wallet_transactions.values_mut() {
+            let [coin] = tx.transparent_coins() else {
+                continue;
+            };
+            match coin.value() {
+                1_000 => {
+                    *tx = TransactionRecord::new_for_test(
+                        tx.txid(),
+                        ConfirmationStatus::Mempool(21.into()),
+                    )
+                    .with_transparent_coins_for_test(vec![coin.clone()]);
+                }
+                2_000 => {
+                    let spent_by = TxId::from_bytes([0x77; 32]);
+                    tx.transparent_coins_mut()[0].set_spending_transaction(Some(spent_by));
+                }
+                _ => (),
+            }
+        }
+        let account = zip32::AccountId::ZERO;
+        let balance = wallet
+            .catecash_balance_json(account)
+            .expect("the synthetic wallet tracks all balances");
+        assert_eq!(balance["confirmed_transparent_balance"], "5001");
+        assert_eq!(balance["unconfirmed_transparent_balance"], "1000");
+        assert_eq!(balance["total_transparent_balance"], "6001");
+        assert_eq!(
+            wallet
+                .confirmed_balance_excluding_dust::<TransparentCoin>(account)
+                .expect("the synthetic wallet has transparent viewing capability")
+                .into_u64(),
+            0
         );
     }
 
