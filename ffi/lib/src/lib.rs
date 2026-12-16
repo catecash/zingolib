@@ -4378,6 +4378,17 @@ pub fn cate20_dex_build_intent(
 }
 
 #[uniffi::export]
+pub fn cate20_dex_intent_txid(raw_hex: String) -> Result<String, ZingolibError> {
+    if raw_hex.len() > 16_000 {
+        return Err(ZingolibError::DexInvalidTerms);
+    }
+    let raw = hex::decode(raw_hex).map_err(|_| ZingolibError::DexInvalidTerms)?;
+    wallet::transparent::dex_intent_txid(&raw)
+        .map(|txid| txid.to_string())
+        .map_err(dex_wallet_error)
+}
+
+#[uniffi::export]
 pub fn cate20_dex_validate_intent(
     preview: Cate20DexIntentPreview,
     relay_tip: u32,

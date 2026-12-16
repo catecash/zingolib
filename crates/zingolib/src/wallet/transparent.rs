@@ -146,6 +146,17 @@ fn intent_required(anchor: u64, fee: u64) -> Result<u64, DexSigningError> {
     anchor.checked_add(fee).ok_or(DexSigningError::InvalidTerms)
 }
 
+/// Compute the canonical Catecash transaction ID from the exact bytes submitted.
+pub fn dex_intent_txid(raw: &[u8]) -> Result<TxId, WalletError> {
+    let mut bytes = raw;
+    let tx = Transaction::read(&mut bytes, BranchId::Catecash)
+        .map_err(|_| DexSigningError::InvalidTerms)?;
+    if !bytes.is_empty() {
+        return Err(DexSigningError::InvalidTerms.into());
+    }
+    Ok(tx.txid())
+}
+
 fn verify_signed_dex_intent(
     raw: &[u8],
     record: &[u8],
@@ -1802,6 +1813,11 @@ mod tests {
             .build_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 100, 2_000)
             .expect("the wallet builds a signed intent");
         assert_eq!(raw_transaction.txid(), txid);
+        assert_eq!(dex_intent_txid(&preview.raw).expect("review ID"), txid);
+        let mut trailing = preview.raw.clone();
+        trailing.push(0);
+        assert!(dex_intent_txid(&trailing).is_err());
+        assert!(dex_intent_txid(&[]).is_err());
         assert_eq!(
             wallet
                 .validate_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 100, 90, &preview)

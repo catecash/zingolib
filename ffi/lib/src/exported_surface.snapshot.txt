@@ -89,6 +89,7 @@ send_swap_deposit(vault_address: String, amount: u64, memo_hex: String) -> Resul
 send_cate20_transfer(source: String, ticker: String, amount: String, nonce: String, recipient: String) -> Result<String, ZingolibError>
 send_cate20_deploy(source: String, ticker: String) -> Result<String, ZingolibError>
 cate20_dex_build_intent(source: String, ticker: String, amount: String, nonce: String, price_catemoto: String, expiry_height: u32, anchor_catemoto: String) -> Result<String, ZingolibError>
+cate20_dex_intent_txid(raw_hex: String) -> Result<String, ZingolibError>
 cate20_dex_validate_intent(preview: Cate20DexIntentPreview, relay_tip: u32) -> Result<Cate20DexValidation, ZingolibError>
 cate20_dex_preview_intent(source: String, ticker: String, amount: String, nonce: String, price_catemoto: String, expiry_height: u32, anchor_catemoto: String) -> Result<Cate20DexPreviewResult, ZingolibError>
 cate20_dex_sign_offer(source: String, ready_intent_json: String) -> Result<String, ZingolibError>
