@@ -293,7 +293,7 @@ async fn run() -> Result<(), String> {
             .wallet()
             .read()
             .await
-            .sign_dex_offer(SELLER, &accepted)
+            .sign_dex_offer(SELLER, &accepted, 2_000)
             .map_err(|error| error.to_string())?;
         request("/dex/offers", Some(&json!({ "offer": offer })))?;
         println!("Rust wallet signed offer: {txid}");
@@ -316,7 +316,7 @@ async fn run() -> Result<(), String> {
         .complete_dex_fill(&buyer_address, &accepted, &offer)
         .await
         .map_err(|error| error.to_string())?;
-    let submission = serde_json::to_value(fill).map_err(|error| error.to_string())?;
+    let submission = json!({ "buyer": fill.buyer, "rawHex": fill.raw_hex });
     let mut result = None;
     for _ in 0..40 {
         match request(&format!("/dex/offers/{txid}/fill"), Some(&submission)) {

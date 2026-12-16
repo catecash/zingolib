@@ -50,9 +50,13 @@ pub struct DexIntentAcceptance {
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DexCompletedFill {
+    pub txid: String,
+    pub fee_catemoto: String,
+    pub required_catemoto: String,
+    pub change_catemoto: String,
     pub buyer: DexCoin,
-    #[serde(rename = "rawHex")]
     pub raw_hex: String,
 }
 
@@ -64,6 +68,22 @@ pub struct DexIntentPreview {
     pub anchor_zat: u64,
     pub funding: DexCoin,
     pub change_zat: u64,
+}
+
+struct IntentContext {
+    record: Vec<u8>,
+    source: TransparentAddress,
+    address_id: TransparentAddressId,
+    target_height: BlockHeight,
+    fee_zat: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IntentValidation {
+    Valid,
+    FeeChanged,
+    InputUnavailable,
+    TransactionExpired,
 }
 
 impl DexIntentAcceptance {
@@ -130,6 +150,17 @@ fn intent_required(anchor: u64, fee: u64) -> Result<u64, DexSigningError> {
     anchor.checked_add(fee).ok_or(DexSigningError::InvalidTerms)
 }
 
+/// Compute the canonical Catecash transaction ID from the exact bytes submitted.
+pub fn dex_intent_txid(raw: &[u8]) -> Result<TxId, WalletError> {
+    let mut bytes = raw;
+    let tx = Transaction::read(&mut bytes, BranchId::Catecash)
+        .map_err(|_| DexSigningError::InvalidTerms)?;
+    if !bytes.is_empty() {
+        return Err(DexSigningError::InvalidTerms.into());
+    }
+    Ok(tx.txid())
+}
+
 fn verify_signed_dex_intent(
     raw: &[u8],
     record: &[u8],
@@ -138,7 +169,7 @@ fn verify_signed_dex_intent(
     funding: &DexCoin,
     fee_zat: u64,
     change_zat: u64,
-) -> Result<(), WalletError> {
+) -> Result<BlockHeight, WalletError> {
     let required = intent_required(anchor_zat, fee_zat)?;
     let change = funding
         .value_zat
@@ -169,7 +200,7 @@ fn verify_signed_dex_intent(
     {
         return Err(DexSigningError::InvalidTerms.into());
     }
-    Ok(())
+    Ok(transaction.expiry_height())
 }
 
 /// The maximum size, in bytes, of an OP_RETURN payload that relays on the
@@ -586,7 +617,7 @@ impl LightWallet {
         .map(|(preview, _)| preview)
     }
 
-    fn dex_intent_raw(
+    fn intent_context(
         &self,
         encoded_source: &str,
         ticker: &str,
@@ -594,8 +625,7 @@ impl LightWallet {
         nonce: &str,
         price_catemoto: &str,
         expiry_height: u32,
-        anchor_zat: u64,
-    ) -> Result<(DexIntentPreview, BlockHeight), WalletError> {
+    ) -> Result<IntentContext, WalletError> {
         if self.chain_type != crate::config::ChainType::CatecashDevnet {
             return Err(DexSigningError::InvalidTerms.into());
         }
@@ -626,18 +656,30 @@ impl LightWallet {
         let fee_zat = self
             .dex_intent_fee(&source, &record, target_height)?
             .into_u64();
-        let required = intent_required(anchor_zat, fee_zat)?;
-        let coin = self
-            .spendable_transparent_coins(target_height, false, false)
+        Ok(IntentContext {
+            record,
+            source,
+            address_id,
+            target_height,
+            fee_zat,
+        })
+    }
+
+    fn intent_coins<'a>(
+        &'a self,
+        encoded_source: &'a str,
+        target_height: BlockHeight,
+    ) -> impl Iterator<Item = &'a TransparentCoin> {
+        self.spendable_transparent_coins(target_height, false, false)
             .into_iter()
-            .filter(|coin| coin.address() == encoded_source)
-            .filter(|coin| {
+            .filter(move |coin| coin.address() == encoded_source)
+            .filter(move |coin| {
                 self.output_transaction(*coin)
                     .transaction()
                     .transparent_bundle()
                     .is_some_and(|bundle| !bundle.is_coinbase())
             })
-            .filter(|coin| {
+            .filter(move |coin| {
                 self.output_transaction(*coin)
                     .status()
                     .get_confirmed_height()
@@ -645,6 +687,90 @@ impl LightWallet {
                         u32::from(target_height).saturating_sub(u32::from(height)) >= 10
                     })
             })
+    }
+
+    /// Check the original outpoint against the current spendable set and fee rule.
+    pub fn validate_dex_intent(
+        &self,
+        encoded_source: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        price_catemoto: &str,
+        expiry_height: u32,
+        relay_tip: u32,
+        reviewed: &DexIntentPreview,
+    ) -> Result<IntentValidation, WalletError> {
+        let context = self.intent_context(
+            encoded_source,
+            ticker,
+            amount,
+            nonce,
+            price_catemoto,
+            expiry_height,
+        )?;
+        let funding = &reviewed.funding;
+        let tx_expiry = verify_signed_dex_intent(
+            &reviewed.raw,
+            &context.record,
+            &context.source,
+            reviewed.anchor_zat,
+            funding,
+            reviewed.fee_zat,
+            reviewed.change_zat,
+        )?;
+        if relay_tip >= expiry_height {
+            return Err(DexSigningError::IntentExpired.into());
+        }
+        if relay_tip >= u32::from(tx_expiry) || context.target_height > tx_expiry {
+            return Ok(IntentValidation::TransactionExpired);
+        }
+        if reviewed.change_zat > 0 && reviewed.change_zat < 1_000 {
+            return Err(DexSigningError::InvalidTerms.into());
+        }
+        if context.fee_zat != reviewed.fee_zat {
+            return Ok(IntentValidation::FeeChanged);
+        }
+        let expected = OutPoint::new(funding.txid, funding.vout);
+        if !self
+            .intent_coins(encoded_source, context.target_height)
+            .any(|coin| {
+                OutPoint::from(coin.output_id()) == expected && coin.value() == funding.value_zat
+            })
+        {
+            return Ok(IntentValidation::InputUnavailable);
+        }
+        Ok(IntentValidation::Valid)
+    }
+
+    fn dex_intent_raw(
+        &self,
+        encoded_source: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        price_catemoto: &str,
+        expiry_height: u32,
+        anchor_zat: u64,
+    ) -> Result<(DexIntentPreview, BlockHeight), WalletError> {
+        let IntentContext {
+            record,
+            source,
+            address_id,
+            target_height,
+            fee_zat,
+        } = self.intent_context(
+            encoded_source,
+            ticker,
+            amount,
+            nonce,
+            price_catemoto,
+            expiry_height,
+        )?;
+        let tip_height = u32::from(target_height).saturating_sub(1);
+        let required = intent_required(anchor_zat, fee_zat)?;
+        let coin = self
+            .intent_coins(encoded_source, target_height)
             .filter(|coin| matches!(coin.value().checked_sub(required), Some(0 | 1_000..)))
             .min_by_key(|coin| coin.value())
             .ok_or_else(|| WalletError::Dex(DexSigningError::InsufficientFunds))?;
@@ -693,7 +819,7 @@ impl LightWallet {
         if accepted.record.len() != 51
             || accepted.accepted_height == 0
             || accepted.accepted_height > accepted.scanned_height
-            || accepted.scanned_height > current_height
+            || accepted.scanned_height != current_height
             || accepted.confirmations != accepted.scanned_height - accepted.accepted_height + 1
         {
             return Err(DexSigningError::StaleChain.into());
@@ -716,10 +842,37 @@ impl LightWallet {
         Ok(())
     }
 
+    fn confirmed_dex_coin(
+        &self,
+        coin: &TransparentCoin,
+        target_height: BlockHeight,
+        script: &zcash_transparent::address::Script,
+    ) -> bool {
+        let parent = self.output_transaction(coin);
+        parent
+            .status()
+            .get_confirmed_height()
+            .is_some_and(|h| h < target_height)
+            && parent
+                .transaction()
+                .transparent_bundle()
+                .is_some_and(|outputs| {
+                    !outputs.is_coinbase()
+                        && outputs
+                            .vout
+                            .get(coin.output_id().output_index() as usize)
+                            .is_some_and(|out| {
+                                *out.script_pubkey() == *script
+                                    && out.value().into_u64() == coin.value()
+                            })
+                })
+    }
+
     pub fn sign_dex_offer(
         &self,
         encoded_source: &str,
         accepted: &DexIntentAcceptance,
+        reviewed_anchor: u64,
     ) -> Result<SignedIntentOffer, WalletError> {
         if self.chain_type != crate::config::ChainType::CatecashDevnet {
             return Err(WalletError::TransparentBuild(
@@ -770,15 +923,18 @@ impl LightWallet {
                 coin.output_id().txid() == accepted.txid && coin.output_id().output_index() == 1
             })
             .ok_or_else(|| WalletError::Dex(DexSigningError::SpentInput))?;
-        if anchor.address() != encoded_source {
-            return Err(WalletError::TransparentBuild(
-                "intent anchor belongs to another address".into(),
-            ));
+        if anchor.address() != encoded_source
+            || reviewed_anchor < 1_000
+            || anchor.value() != reviewed_anchor
+            || bundle.vout[1].value().into_u64() != reviewed_anchor
+        {
+            return Err(DexSigningError::InvalidTerms.into());
         }
         let second = coins
             .into_iter()
             .filter(|coin| coin.address() == encoded_source)
             .filter(|coin| coin.output_id() != anchor.output_id())
+            .filter(|coin| self.confirmed_dex_coin(coin, target_height, &script))
             .filter(|coin| coin.value() > 0)
             .min_by_key(|coin| coin.value())
             .ok_or_else(|| WalletError::Dex(DexSigningError::SpentInput))?;
@@ -872,10 +1028,12 @@ impl LightWallet {
         let minimum = price
             .checked_add(fee)
             .ok_or_else(|| WalletError::TransparentBuild("buyer funding amount overflow".into()))?;
+        let script = source.script().into();
         let coin = self
             .spendable_transparent_coins(target_height, false, false)
             .into_iter()
             .filter(|coin| coin.address() == encoded_source)
+            .filter(|coin| self.confirmed_dex_coin(coin, target_height, &script))
             .filter(|coin| coin.value() == minimum || coin.value() >= minimum.saturating_add(1_000))
             .min_by_key(|coin| coin.value())
             .ok_or_else(|| WalletError::Dex(DexSigningError::InsufficientFunds))?;
@@ -887,7 +1045,21 @@ impl LightWallet {
                 .map_err(WalletError::TransparentBuild)?;
         catecash_standing_sale_writer::verify_intent_fill(offer, &buyer, &raw)
             .map_err(WalletError::TransparentBuild)?;
+        let transaction = Transaction::read(raw.as_slice(), BranchId::Catecash)
+            .map_err(|_| DexSigningError::InvalidTerms)?;
+        let outputs = &transaction
+            .transparent_bundle()
+            .ok_or(DexSigningError::InvalidTerms)?
+            .vout;
+        let change = outputs.get(2).map_or(0, |output| output.value().into_u64());
+        if buyer.value_zat.checked_sub(change) != Some(minimum) {
+            return Err(DexSigningError::InvalidTerms.into());
+        }
         Ok(DexCompletedFill {
+            txid: transaction.txid().to_string(),
+            fee_catemoto: fee.to_string(),
+            required_catemoto: minimum.to_string(),
+            change_catemoto: change.to_string(),
             buyer,
             raw_hex: hex::encode(raw),
         })
@@ -1362,7 +1534,7 @@ mod tests {
             .expect("the fixture funds the anchor, fee and any change")
         }
 
-        fn verify(&self, raw: &[u8]) -> Result<(), WalletError> {
+        fn verify(&self, raw: &[u8]) -> Result<BlockHeight, WalletError> {
             verify_signed_dex_intent(
                 raw,
                 &self.record,
@@ -1631,6 +1803,52 @@ mod tests {
                 .build_dex_intent_raw(&encoded_address, "CAT", "1", "2", "3000", 100, 300_000)
                 .is_err()
         );
+        let long_sale = wallet
+            .preview_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 500, 2_000)
+            .expect("long sale preview");
+        assert_eq!(
+            wallet
+                .validate_dex_intent(
+                    &encoded_address,
+                    "CAT",
+                    "1",
+                    "2",
+                    "3000",
+                    500,
+                    400,
+                    &long_sale
+                )
+                .expect("transaction expires before the sale"),
+            IntentValidation::TransactionExpired
+        );
+        let mut preview = wallet
+            .preview_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 100, 2_000)
+            .expect("reviewable sale");
+        let check = |p: &DexIntentPreview| {
+            wallet.validate_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 100, 90, p)
+        };
+        assert_eq!(
+            check(&preview).expect("validation result"),
+            IntentValidation::Valid
+        );
+        assert!(
+            wallet
+                .validate_dex_intent(&encoded_address, "CAT", "1", "3", "3000", 100, 90, &preview)
+                .is_err()
+        );
+        assert!(
+            wallet
+                .validate_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 1, 90, &preview)
+                .is_err()
+        );
+        preview.fee_zat += 1;
+        preview.funding.value_zat += 1;
+        assert_eq!(
+            check(&preview).expect("validation result"),
+            IntentValidation::FeeChanged
+        );
+        preview.fee_zat -= 1;
+        preview.funding.value_zat -= 1;
         let raw_intent = wallet
             .build_dex_intent_raw(&encoded_address, "CAT", "1", "2", "3000", 100, 2_000)
             .expect("the confirmed fixture coin funds this intent");
@@ -1645,6 +1863,17 @@ mod tests {
             .build_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 100, 2_000)
             .expect("the wallet builds a signed intent");
         assert_eq!(raw_transaction.txid(), txid);
+        assert_eq!(dex_intent_txid(&preview.raw).expect("review ID"), txid);
+        let mut trailing = preview.raw.clone();
+        trailing.push(0);
+        assert!(dex_intent_txid(&trailing).is_err());
+        assert!(dex_intent_txid(&[]).is_err());
+        assert_eq!(
+            wallet
+                .validate_dex_intent(&encoded_address, "CAT", "1", "2", "3000", 100, 90, &preview)
+                .expect("spent funding status"),
+            IntentValidation::InputUnavailable
+        );
         let bundle = wallet
             .wallet_transactions
             .get(&txid)
@@ -1731,10 +1960,23 @@ mod tests {
             .expect("the terms encode"),
         };
         let offer = wallet
-            .sign_dex_offer(&encoded_address, &accepted)
+            .sign_dex_offer(&encoded_address, &accepted, 2_000)
             .expect("a confirmed accepted intent can be signed");
         catecash_standing_sale_writer::verify_intent_offer(&offer)
             .expect("the seller signature binds the fill");
+        assert!(matches!(
+            wallet.sign_dex_offer(&encoded_address, &accepted, 2_001),
+            Err(WalletError::Dex(DexSigningError::InvalidTerms))
+        ));
+        for index in 0..2 {
+            let mut changed = offer.clone();
+            changed.seller[index].script_sig[1] ^= 1;
+            assert!(catecash_standing_sale_writer::verify_intent_offer(&changed).is_err());
+        }
+        assert_eq!(
+            offer.payout_zat,
+            offer.seller[0].value_zat + offer.seller[1].value_zat + 3_000
+        );
         let offer_json = serde_json::to_string(&offer).expect("the UniFFI offer serializes");
         let parsed: catecash_standing_sale_writer::SignedIntentOffer =
             serde_json::from_str(&offer_json).expect("the DEX offer parses without conversion");
@@ -1752,7 +1994,7 @@ mod tests {
         };
         assert!(
             wallet
-                .sign_dex_offer(&encoded_address, &wrong_record)
+                .sign_dex_offer(&encoded_address, &wrong_record, 2_000)
                 .is_err()
         );
         let wrong_height = DexIntentAcceptance {
@@ -1762,14 +2004,14 @@ mod tests {
         };
         assert!(
             wallet
-                .sign_dex_offer(&encoded_address, &wrong_height)
+                .sign_dex_offer(&encoded_address, &wrong_height, 2_000)
                 .is_err()
         );
         let external = pepper_sync::keys::transparent::encode_address(
             &wallet.chain_type(),
             TransparentAddress::PublicKeyHash([2; 20]),
         );
-        assert!(wallet.sign_dex_offer(&external, &accepted).is_err());
+        assert!(wallet.sign_dex_offer(&external, &accepted, 2_000).is_err());
         let selected_second = TxId::from_bytes(offer.seller[1].txid);
         wallet
             .wallet_transactions
@@ -1780,7 +2022,7 @@ mod tests {
             .find(|coin| coin.output_id().output_index() == offer.seller[1].vout)
             .expect("the selected seller input is recorded")
             .set_spending_transaction(Some(TxId::from_bytes([0x79; 32])));
-        if let Ok(replacement) = wallet.sign_dex_offer(&encoded_address, &accepted) {
+        if let Ok(replacement) = wallet.sign_dex_offer(&encoded_address, &accepted, 2_000) {
             assert_ne!(
                 (replacement.seller[1].txid, replacement.seller[1].vout),
                 (offer.seller[1].txid, offer.seller[1].vout)
@@ -1799,7 +2041,11 @@ mod tests {
             BlockHeight::from_u32(1)..BlockHeight::from_u32(101),
             ScanPriority::Scanned,
         )]);
-        assert!(wallet.sign_dex_offer(&encoded_address, &accepted).is_err());
+        assert!(
+            wallet
+                .sign_dex_offer(&encoded_address, &accepted, 2_000)
+                .is_err()
+        );
         wallet.sync_state = SyncState::new_for_test(vec![ScanRange::from_parts(
             BlockHeight::from_u32(1)..BlockHeight::from_u32(61),
             ScanPriority::Scanned,
@@ -1890,6 +2136,20 @@ mod tests {
         let submission = serde_json::to_value(&fill).expect("the DEX request serializes");
         assert_eq!(submission["buyer"]["vout"], expected_buyer.vout);
         assert_eq!(submission["rawHex"], fill.raw_hex);
+        let price = offer.payout_zat - offer.seller[0].value_zat - offer.seller[1].value_zat;
+        assert_eq!(custom_fee_fill.fee_catemoto, "10000");
+        assert_eq!(
+            custom_fee_fill.required_catemoto,
+            (price + 10_000).to_string()
+        );
+        assert_eq!(
+            custom_fee_fill.change_catemoto,
+            (expected_buyer.value_zat - price - 10_000).to_string()
+        );
+        assert_eq!(submission["txid"], fill.txid);
+        assert_eq!(submission["feeCatemoto"], fill.fee_catemoto);
+        assert_eq!(submission["requiredCatemoto"], fill.required_catemoto);
+        assert_eq!(submission["changeCatemoto"], fill.change_catemoto);
         if let Ok(path) = std::env::var("CATE20_COMPLETED_FILL_FIXTURE") {
             std::fs::write(
                 path,
@@ -1917,6 +2177,7 @@ mod tests {
             .expect("the first fill parses");
         let competing_transaction = Transaction::read(competing_raw.as_slice(), BranchId::Catecash)
             .expect("the competing fill parses");
+        assert_eq!(fill.txid, first_transaction.txid().to_string());
         assert_ne!(first_transaction.txid(), competing_transaction.txid());
         assert_eq!(
             first_transaction
@@ -1990,7 +2251,7 @@ mod tests {
             ..accepted.clone()
         };
         assert!(matches!(
-            wallet.sign_dex_offer(&encoded_address, &wrong_block),
+            wallet.sign_dex_offer(&encoded_address, &wrong_block, 2_000),
             Err(WalletError::Dex(DexSigningError::StaleChain))
         ));
         let mut saved = Vec::new();
@@ -2001,7 +2262,7 @@ mod tests {
         let mut restarted =
             LightWallet::read(saved.as_slice(), chain).expect("the wallet reopens after restart");
         restarted
-            .sign_dex_offer(&encoded_address, &accepted)
+            .sign_dex_offer(&encoded_address, &accepted, 2_000)
             .expect("the accepted intent remains signable after restart");
         restarted
             .build_dex_fill(&encoded_buyer, &accepted, &offer)
@@ -2026,7 +2287,7 @@ mod tests {
         );
         assert!(
             restarted
-                .sign_dex_offer(&encoded_address, &accepted)
+                .sign_dex_offer(&encoded_address, &accepted, 2_000)
                 .is_err()
         );
         assert!(
@@ -2043,7 +2304,11 @@ mod tests {
             .find(|coin| coin.output_id().output_index() == 1)
             .expect("the accepted intent has an anchor")
             .set_spending_transaction(Some(TxId::from_bytes([0x78; 32])));
-        assert!(wallet.sign_dex_offer(&encoded_address, &accepted).is_err());
+        assert!(
+            wallet
+                .sign_dex_offer(&encoded_address, &accepted, 2_000)
+                .is_err()
+        );
         wallet.sync_state = SyncState::new_for_test(vec![ScanRange::from_parts(
             BlockHeight::from_u32(1)..BlockHeight::from_u32(102),
             ScanPriority::Scanned,

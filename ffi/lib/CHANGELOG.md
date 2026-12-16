@@ -13,11 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change, and transaction bytes after checking the signed record and seller outputs.
   Its tagged result distinguishes a signed preview from invalid terms, stale
   wallet data, and insufficient confirmed funds.
+- `cate20_dex_intent_txid` derives the transaction ID before seller broadcast for recovery.
+- `cate20_dex_validate_intent` returns a typed confirmation status for a
+  reviewed preview using current wallet data and the relay tip.
 - `cate20_dex_build_intent` returns a wallet-signed Devnet intent transaction for DEX submission.
-- `cate20_dex_sign_offer` validates an accepted Devnet intent response and signs the seller offer with wallet-owned keys.
+- `cate20_dex_sign_offer` requires the saved decimal `reviewedAnchorCatemoto`
+  alongside the accepted Devnet intent and signs the verified seller inputs with wallet-owned keys.
 - `cate20_dex_complete_fill` checks the accepted intent and signed offer against
-  the indexer, signs with wallet-owned buyer funds, and returns `{ buyer, rawHex }`
-  for DEX submission.
+  the indexer and signs with wallet-owned buyer funds. The result includes
+  `txid`, `feeCatemoto`, `requiredCatemoto` and `changeCatemoto` for review.
+  Only `buyer` and `rawHex` go to the DEX.
 - DEX signing calls return stable UniFFI error variants for invalid terms, stale
   chain data, missing or expired intents, spent inputs, invalid signatures, and
   insufficient confirmed funds.

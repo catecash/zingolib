@@ -15,9 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks the signed intent record against the sale terms and verifies that
   output 1 pays the reviewed anchor amount to the seller. The funding input
   covers the anchor and fee. Any change must return to the seller in output 2.
-  Seller signing rejects an intent at its
-  expiry height, matching the DEX readiness rule. Buyer completion checks the
-  seller account hash against the accepted intent. Signing errors for stale
+  At confirmation the wallet rechecks the signed terms, transaction expiry,
+  current fee and spendability of the reviewed seller output.
+  `dex_intent_txid` identifies the signed transaction before broadcast.
+  Seller signing verifies the reviewed anchor amount, both confirmed inputs,
+  and the current relay block before expiry. Buyer completion checks the
+  seller account hash against the accepted intent and selects a confirmed
+  buyer output. Before returning a fill, the wallet requires completed sync,
+  verifies all three unspent outputs with the indexer, and checks that the
+  wallet, relay and indexer agree on the tip height and hash.
+  The signed fill includes its transaction ID and decimal
+  strings for the fee, total buyer cost and change. Signing errors for stale
   chain data, expired intents, spent inputs, invalid signatures, and
   insufficient confirmed funds have typed variants.
 - Devnet CATE-20 standard deployments use uppercase ASCII tickers, eight fixed decimals, and assign 42 billion displayed tokens to the creator.
@@ -171,6 +179,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names it through `zingolib` or `zl-common`.
 
 ### Fixed
+- Catecash totals now include every unspent catemoto, even in small confirmed
+  or pending outputs. Mining reward maturity and spend selection still apply.
 - Catecash wallets whose shielded balance exceeds 21 million CATE can
   calculate spendable funds. Note selection keeps each send within the
   transaction amount limit and leaves the remaining notes for later sends.
