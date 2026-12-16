@@ -15,6 +15,8 @@
 // here and record the change in CHANGELOG.md. Lines beginning with // and
 // blank lines are not part of the snapshot.
 
+#[derive(uniffi::Enum)] Cate20DexPreviewError = InvalidTerms | StaleWalletData | InsufficientFunds
+#[derive(uniffi::Enum)] Cate20DexPreviewResult = Preview { preview: Cate20DexIntentPreview } | Error { code: Cate20DexPreviewError }
 #[derive(uniffi::Enum)] IndexerChoice = Offline | Default | Named { uri: String }
 #[derive(uniffi::Record)] IndexerConnection { indexer: IndexerChoice, chain_hint: String, sync: SyncSettings }
 #[derive(uniffi::Record)] Cate20DexIntentPreview { raw_hex: String, seller: String, ticker: String, amount: String, nonce: String, price_catemoto: String, fee_catemoto: String, anchor_catemoto: String, required_catemoto: String, funding_txid: String, funding_vout: u32, funding_catemoto: String, change_catemoto: String, expiry_height: u32, anchor_vout: u32 }
@@ -86,7 +88,7 @@ send_swap_deposit(vault_address: String, amount: u64, memo_hex: String) -> Resul
 send_cate20_transfer(source: String, ticker: String, amount: String, nonce: String, recipient: String) -> Result<String, ZingolibError>
 send_cate20_deploy(source: String, ticker: String) -> Result<String, ZingolibError>
 cate20_dex_build_intent(source: String, ticker: String, amount: String, nonce: String, price_catemoto: String, expiry_height: u32, anchor_catemoto: String) -> Result<String, ZingolibError>
-cate20_dex_preview_intent(source: String, ticker: String, amount: String, nonce: String, price_catemoto: String, expiry_height: u32, anchor_catemoto: String) -> Result<Cate20DexIntentPreview, ZingolibError>
+cate20_dex_preview_intent(source: String, ticker: String, amount: String, nonce: String, price_catemoto: String, expiry_height: u32, anchor_catemoto: String) -> Result<Cate20DexPreviewResult, ZingolibError>
 cate20_dex_sign_offer(source: String, ready_intent_json: String) -> Result<String, ZingolibError>
 cate20_dex_complete_fill(source: String, ready_intent_json: String, signed_offer_json: String) -> Result<String, ZingolibError>
 cate20_dex_complete_fill_with_fee(source: String, ready_intent_json: String, signed_offer_json: String, fee_catemoto: u64) -> Result<String, ZingolibError>

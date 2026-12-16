@@ -724,6 +724,8 @@ pub struct SyncSettings {
     pub min_confirmations: u32,
 }
 
+/// The selected input covers required_catemoto = anchor_catemoto + fee_catemoto,
+/// with the remainder paid to the seller as change_catemoto or "0" for exact funding.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Cate20DexIntentPreview {
     pub raw_hex: String,
@@ -741,6 +743,40 @@ pub struct Cate20DexIntentPreview {
     pub change_catemoto: String,
     pub expiry_height: u32,
     pub anchor_vout: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Cate20DexPreviewError {
+    InvalidTerms,
+    StaleWalletData,
+    InsufficientFunds,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Cate20DexPreviewResult {
+    Preview { preview: Cate20DexIntentPreview },
+    Error { code: Cate20DexPreviewError },
+}
+
+fn preview_wallet_error(error: WalletError) -> ZingolibError {
+    match error {
+        WalletError::NoSyncData | WalletError::SyncIncomplete => ZingolibError::DexStaleChain,
+        other => dex_wallet_error(other),
+    }
+}
+
+fn preview_result(
+    result: Result<Cate20DexIntentPreview, ZingolibError>,
+) -> Result<Cate20DexPreviewResult, ZingolibError> {
+    use Cate20DexPreviewError as Code;
+    let code = match result {
+        Ok(preview) => return Ok(Cate20DexPreviewResult::Preview { preview }),
+        Err(ZingolibError::DexInvalidTerms | ZingolibError::DexIntentExpired) => Code::InvalidTerms,
+        Err(ZingolibError::DexStaleChain | ZingolibError::DexSpentInput) => Code::StaleWalletData,
+        Err(ZingolibError::DexInsufficientFunds) => Code::InsufficientFunds,
+        Err(error) => return Err(error),
+    };
+    Ok(Cate20DexPreviewResult::Error { code })
 }
 
 impl Cate20DexIntentPreview {
@@ -787,10 +823,7 @@ impl Cate20DexIntentPreview {
             || !ticker.bytes().all(|byte| byte.is_ascii_uppercase())
             || fee == 0
             || anchor < 1_000
-            || funding
-                != required
-                    .checked_add(change)
-                    .ok_or(ZingolibError::DexInvalidTerms)?
+            || funding.checked_sub(required) != Some(change)
             || expiry_height == 0
             || raw_hex.is_empty()
             || raw_hex.len() % 2 != 0
@@ -849,6 +882,61 @@ mod cate20_dex_intent_preview_tests {
     }
 
     #[test]
+    fn tagged_preview_preserves_the_signed_record() -> Result<(), ZingolibError> {
+        let signed = preview("1", "1000", "2000", "3000", "0")?;
+        assert_eq!(
+            preview_result(Ok(signed.clone()))?,
+            Cate20DexPreviewResult::Preview { preview: signed }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_preview_classifies_wallet_errors() -> Result<(), ZingolibError> {
+        use Cate20DexPreviewError as Code;
+        use wallet::error::DexSigningError as Dex;
+        for (error, code) in [
+            (Dex::InvalidTerms.into(), Code::InvalidTerms),
+            (Dex::IntentExpired.into(), Code::InvalidTerms),
+            (WalletError::NoSyncData, Code::StaleWalletData),
+            (WalletError::SyncIncomplete, Code::StaleWalletData),
+            (Dex::StaleChain.into(), Code::StaleWalletData),
+            (Dex::SpentInput.into(), Code::StaleWalletData),
+            (Dex::InsufficientFunds.into(), Code::InsufficientFunds),
+        ] {
+            assert_eq!(
+                preview_result(Err(preview_wallet_error(error)))?,
+                Cate20DexPreviewResult::Error { code }
+            );
+        }
+        assert!(matches!(
+            preview_result(Err(ZingolibError::LightclientLockPoisoned)),
+            Err(ZingolibError::LightclientLockPoisoned)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_anchor_returns_a_tag_before_wallet_access() -> Result<(), ZingolibError> {
+        let outcome = cate20_dex_preview_intent(
+            "seller".into(),
+            "CAT".into(),
+            "1".into(),
+            "2".into(),
+            "1".into(),
+            100,
+            "999".into(),
+        )?;
+        assert_eq!(
+            outcome,
+            Cate20DexPreviewResult::Error {
+                code: Cate20DexPreviewError::InvalidTerms
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
     fn preserves_catemoto_above_javascript_safe_integer() -> Result<(), ZingolibError> {
         let funding = 9_007_199_254_740_993_u64;
         let change = funding - 3_000;
@@ -880,6 +968,26 @@ mod cate20_dex_intent_preview_tests {
         )?;
         assert_eq!(quote.funding_catemoto, funding.to_string());
         assert!(preview("1", "1", &funding.to_string(), &funding.to_string(), "0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validates_exact_funding_and_the_reported_remainder() -> Result<(), ZingolibError> {
+        let exact = preview("1", "1000", "2000", "3000", "0")?;
+        assert_eq!(exact.required_catemoto, exact.funding_catemoto);
+        assert_eq!(exact.change_catemoto, "0");
+        for (fee, funding, change) in [
+            ("1000", "2999", "0"),
+            ("1001", "4000", "1000"),
+            ("1000", "4000", "999"),
+            ("1000", "4000", "1001"),
+            ("1000", "3000", "18446744073709551615"),
+        ] {
+            assert!(matches!(
+                preview("1", fee, "2000", funding, change),
+                Err(ZingolibError::DexInvalidTerms)
+            ));
+        }
         Ok(())
     }
 
@@ -4223,9 +4331,12 @@ pub fn cate20_dex_preview_intent(
     price_catemoto: String,
     expiry_height: u32,
     anchor_catemoto: String,
-) -> Result<Cate20DexIntentPreview, ZingolibError> {
-    let anchor = dex_anchor_catemoto(&anchor_catemoto)?;
-    with_initialized_lightclient_read(|lightclient| {
+) -> Result<Cate20DexPreviewResult, ZingolibError> {
+    let anchor = match dex_anchor_catemoto(&anchor_catemoto) {
+        Ok(anchor) if anchor >= 1_000 => anchor,
+        _ => return preview_result(Err(ZingolibError::DexInvalidTerms)),
+    };
+    preview_result(with_initialized_lightclient_read(|lightclient| {
         RT.block_on(async {
             let preview = lightclient
                 .wallet()
@@ -4240,7 +4351,7 @@ pub fn cate20_dex_preview_intent(
                     expiry_height,
                     anchor,
                 )
-                .map_err(dex_wallet_error)?;
+                .map_err(preview_wallet_error)?;
             Cate20DexIntentPreview::from_parts(
                 hex::encode(preview.raw),
                 source,
@@ -4257,7 +4368,7 @@ pub fn cate20_dex_preview_intent(
                 expiry_height,
             )
         })
-    })
+    }))
 }
 
 #[derive(Deserialize)]

@@ -1,5 +1,22 @@
 # Catecash DEX native signing errors
 
+## Seller intent preview
+
+`cate20_dex_preview_intent` returns `Cate20DexPreviewResult`. The Swift bridge
+encodes a successful result as `{ "kind": "preview", "preview": … }` and an
+expected failure as `{ "kind": "error", "code": "invalid_terms" }`.
+
+| UniFFI error | Mobile code | Cause |
+| --- | --- | --- |
+| `InvalidTerms` | `invalid_terms` | Invalid or expired terms, or inconsistent signed outputs |
+| `StaleWalletData` | `stale_wallet_data` | Missing or incomplete sync data, stale chain, or spent input |
+| `InsufficientFunds` | `insufficient_funds` | Confirmed funding cannot cover the anchor and fee |
+
+Unexpected native failures use the throwing channel. The seller screen shows
+a localized signing error and requires a new preview.
+
+## Other signing calls
+
 The UniFFI error variant name is the stable code delivered to the mobile wallet.
 The message is diagnostic text. The app selects display text by code.
 

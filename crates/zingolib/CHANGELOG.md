@@ -11,7 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Catecash Devnet wallet methods fund independent buyers, build CATS v2 intents
   as signed raw transactions for DEX submission or wallet-recorded sends,
   partially sign accepted offers, and produce buyer fill submissions with
-  wallet-owned transparent keys. Seller signing rejects an intent at its
+  wallet-owned transparent keys. Before returning a preview, the wallet
+  checks the signed intent record against the sale terms and verifies that
+  output 1 pays the reviewed anchor amount to the seller. The funding input
+  covers the anchor and fee. Any change must return to the seller in output 2.
+  Seller signing rejects an intent at its
   expiry height, matching the DEX readiness rule. Buyer completion checks the
   seller account hash against the accepted intent. Signing errors for stale
   chain data, expired intents, spent inputs, invalid signatures, and

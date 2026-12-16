@@ -56,6 +56,8 @@ pub struct DexCompletedFill {
     pub raw_hex: String,
 }
 
+/// The selected input covers anchor_zat + fee_zat and returns the exact remainder
+/// to the seller in output 2, with change_zat equal to zero for exact funding.
 pub struct DexIntentPreview {
     pub raw: Vec<u8>,
     pub fee_zat: u64,
@@ -121,6 +123,13 @@ fn dex_coin(coin: &TransparentCoin, pubkey: &[u8]) -> DexCoin {
     }
 }
 
+fn intent_required(anchor: u64, fee: u64) -> Result<u64, DexSigningError> {
+    if anchor < 1_000 || fee == 0 {
+        return Err(DexSigningError::InvalidTerms);
+    }
+    anchor.checked_add(fee).ok_or(DexSigningError::InvalidTerms)
+}
+
 fn verify_signed_dex_intent(
     raw: &[u8],
     record: &[u8],
@@ -130,29 +139,35 @@ fn verify_signed_dex_intent(
     fee_zat: u64,
     change_zat: u64,
 ) -> Result<(), WalletError> {
-    let transaction = Transaction::read(raw, BranchId::Catecash)
-        .map_err(|_| WalletError::TransparentBuild("invalid signed intent".into()))?;
+    let required = intent_required(anchor_zat, fee_zat)?;
+    let change = funding
+        .value_zat
+        .checked_sub(required)
+        .ok_or(DexSigningError::InsufficientFunds)?;
+    let mut bytes = raw;
+    let transaction = Transaction::read(&mut bytes, BranchId::Catecash)
+        .map_err(|_| DexSigningError::InvalidTerms)?;
     let bundle = transaction
         .transparent_bundle()
-        .ok_or_else(|| WalletError::TransparentBuild("missing intent outputs".into()))?;
+        .ok_or(DexSigningError::InvalidTerms)?;
     let expected_outputs = if change_zat == 0 { 2 } else { 3 };
     let input = OutPoint::new(funding.txid, funding.vout);
     let seller_script: zcash_transparent::address::Script = seller.script().into();
-    if bundle.vin.len() != 1
+    if !bytes.is_empty()
+        || change != change_zat
+        || bundle.vin.len() != 1
         || bundle.vin[0].prevout() != &input
         || bundle.vout.len() != expected_outputs
+        || bundle.vout[0].value() != Zatoshis::ZERO
         || null_data_payload(bundle.vout[0].script_pubkey().0.0.as_slice()).as_deref()
             != Some(record)
         || bundle.vout[1].value().into_u64() != anchor_zat
         || *bundle.vout[1].script_pubkey() != seller_script
-        || (change_zat > 0 && bundle.vout[2].value().into_u64() != change_zat)
-        || bundle.vout.iter().try_fold(0_u64, |sum, output| {
-            sum.checked_add(output.value().into_u64())
-        }) != funding.value_zat.checked_sub(fee_zat)
+        || (change > 0
+            && (bundle.vout[2].value().into_u64() != change
+                || *bundle.vout[2].script_pubkey() != seller_script))
     {
-        return Err(WalletError::TransparentBuild(
-            "signed intent terms or outputs changed".into(),
-        ));
+        return Err(DexSigningError::InvalidTerms.into());
     }
     Ok(())
 }
@@ -582,9 +597,7 @@ impl LightWallet {
         anchor_zat: u64,
     ) -> Result<(DexIntentPreview, BlockHeight), WalletError> {
         if self.chain_type != crate::config::ChainType::CatecashDevnet {
-            return Err(WalletError::TransparentBuild(
-                "DEX intent requires Catecash Devnet".into(),
-            ));
+            return Err(DexSigningError::InvalidTerms.into());
         }
         let record = catecash_standing_sale_writer::encode_intent_record(
             ticker,
@@ -594,7 +607,8 @@ impl LightWallet {
             expiry_height,
         )
         .map_err(|_| DexSigningError::InvalidTerms)?;
-        let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
+        let source = p2pkh_address(self.chain_type.network_type(), encoded_source)
+            .map_err(|_| DexSigningError::InvalidTerms)?;
         let address_id = self
             .is_transparent_wallet_address(&source)
             .ok_or(DexSigningError::InvalidTerms)?;
@@ -603,12 +617,16 @@ impl LightWallet {
             .ok_or(WalletError::NoSyncData)?
             .0;
         let tip_height = u32::from(target_height).saturating_sub(1);
+        if tip_height == 0 {
+            return Err(DexSigningError::StaleChain.into());
+        }
+        if expiry_height <= tip_height {
+            return Err(DexSigningError::IntentExpired.into());
+        }
         let fee_zat = self
             .dex_intent_fee(&source, &record, target_height)?
             .into_u64();
-        let required = anchor_zat.checked_add(fee_zat).ok_or_else(|| {
-            WalletError::TransparentBuild("intent funding amount overflow".into())
-        })?;
+        let required = intent_required(anchor_zat, fee_zat)?;
         let coin = self
             .spendable_transparent_coins(target_height, false, false)
             .into_iter()
@@ -627,9 +645,7 @@ impl LightWallet {
                         u32::from(target_height).saturating_sub(u32::from(height)) >= 10
                     })
             })
-            .filter(|coin| {
-                coin.value() == required || coin.value() >= required.saturating_add(1_000)
-            })
+            .filter(|coin| matches!(coin.value().checked_sub(required), Some(0 | 1_000..)))
             .min_by_key(|coin| coin.value())
             .ok_or_else(|| WalletError::Dex(DexSigningError::InsufficientFunds))?;
         let secret = self.dex_secret_key(address_id)?;
@@ -647,7 +663,7 @@ impl LightWallet {
         let change = source_coin
             .value_zat
             .checked_sub(required)
-            .ok_or_else(|| WalletError::TransparentBuild("intent funding shortfall".into()))?;
+            .ok_or(DexSigningError::InsufficientFunds)?;
         verify_signed_dex_intent(
             &raw,
             &record,
@@ -1294,20 +1310,20 @@ mod tests {
         raw: Vec<u8>,
         record: Vec<u8>,
         seller: TransparentAddress,
+        anchor: u64,
         funding: DexCoin,
         change: u64,
     }
 
     impl PreviewFixture {
-        fn new() -> Self {
-            let secret = secp256k1::SecretKey::from_secret_bytes([4; 32])
-                .expect("the fixture scalar is valid");
+        fn new(funding_zat: u64) -> Self {
+            let secret = Self::secret();
             let pubkey = secp256k1::PublicKey::from_secret_key(&secret);
             let seller = TransparentAddress::from_pubkey(&pubkey);
             let funding = DexCoin {
                 txid: [7; 32],
                 vout: 0,
-                value_zat: PREVIEW_FUNDING_ZAT,
+                value_zat: funding_zat,
                 pubkey: pubkey.serialize().to_vec(),
                 script_sig: Vec::new(),
             };
@@ -1319,107 +1335,196 @@ mod tests {
                 PREVIEW_EXPIRY_HEIGHT,
             )
             .expect("the fixture terms encode");
-            let raw = build_intent(
-                funding.clone(),
-                &secret,
-                record.clone(),
-                PREVIEW_TIP_HEIGHT,
-                PREVIEW_ANCHOR_ZAT,
-                PREVIEW_FEE_ZAT,
-            )
-            .expect("the fixture intent signs");
+            let raw = Self::sign(&funding, &record, PREVIEW_ANCHOR_ZAT);
             Self {
                 raw,
                 record,
                 seller,
+                anchor: PREVIEW_ANCHOR_ZAT,
                 funding,
-                change: PREVIEW_FUNDING_ZAT - PREVIEW_ANCHOR_ZAT - PREVIEW_FEE_ZAT,
+                change: funding_zat - PREVIEW_ANCHOR_ZAT - PREVIEW_FEE_ZAT,
             }
         }
 
-        fn verify(
-            &self,
-            raw: &[u8],
-            record: &[u8],
-            seller: &TransparentAddress,
-            anchor_zat: u64,
-        ) -> Result<(), WalletError> {
+        fn secret() -> secp256k1::SecretKey {
+            secp256k1::SecretKey::from_secret_bytes([4; 32]).expect("the fixture scalar is valid")
+        }
+
+        fn sign(funding: &DexCoin, record: &[u8], anchor: u64) -> Vec<u8> {
+            build_intent(
+                funding.clone(),
+                &Self::secret(),
+                record.to_vec(),
+                PREVIEW_TIP_HEIGHT,
+                anchor,
+                PREVIEW_FEE_ZAT,
+            )
+            .expect("the fixture funds the anchor, fee and any change")
+        }
+
+        fn verify(&self, raw: &[u8]) -> Result<(), WalletError> {
             verify_signed_dex_intent(
                 raw,
-                record,
-                seller,
-                anchor_zat,
+                &self.record,
+                &self.seller,
+                self.anchor,
                 &self.funding,
                 PREVIEW_FEE_ZAT,
                 self.change,
             )
         }
+
+        fn assert_mismatch(&self, raw: &[u8], case: &str) {
+            assert!(
+                Transaction::read(raw, BranchId::Catecash).is_ok()
+                    && matches!(
+                        self.verify(raw),
+                        Err(WalletError::Dex(DexSigningError::InvalidTerms))
+                    ),
+                "{case} must reach the signed intent comparison and fail"
+            );
+        }
+
+        fn alter_outputs(&self, edit: impl FnOnce(&mut Vec<TxOut>)) -> Vec<u8> {
+            use zcash_primitives::transaction::Authorized;
+
+            let tx = Transaction::read(self.raw.as_slice(), BranchId::Catecash)
+                .expect("the signed fixture is a Catecash transaction");
+            let altered = tx.into_data().map_bundles::<Authorized>(
+                |bundle| {
+                    let mut bundle = bundle.expect("the signed fixture spends a transparent input");
+                    edit(&mut bundle.vout);
+                    Some(bundle)
+                },
+                std::convert::identity,
+                std::convert::identity,
+            );
+            let mut bytes = Vec::new();
+            altered
+                .freeze()
+                .expect("the altered outputs are serializable")
+                .write(&mut bytes)
+                .expect("writing to a byte vector succeeds");
+            bytes
+        }
     }
 
     #[test]
     fn preview_rejects_each_mismatched_review_term() {
-        let fixture = PreviewFixture::new();
-        assert!(
-            fixture
-                .verify(
-                    &fixture.raw,
-                    &fixture.record,
-                    &fixture.seller,
-                    PREVIEW_ANCHOR_ZAT
-                )
-                .is_ok()
-        );
-        for (ticker, amount, nonce, price, expiry) in [
-            ("DOG", "1", "2", "3000", PREVIEW_EXPIRY_HEIGHT),
-            ("CAT", "2", "2", "3000", PREVIEW_EXPIRY_HEIGHT),
-            ("CAT", "1", "3", "3000", PREVIEW_EXPIRY_HEIGHT),
-            ("CAT", "1", "2", "3001", PREVIEW_EXPIRY_HEIGHT),
-            ("CAT", "1", "2", "3000", PREVIEW_EXPIRY_HEIGHT + 1),
+        let fixture = PreviewFixture::new(PREVIEW_FUNDING_ZAT);
+        assert!(fixture.verify(&fixture.raw).is_ok());
+        for (case, ticker, amount, nonce, price, expiry) in [
+            ("ticker", "DOG", "1", "2", "3000", PREVIEW_EXPIRY_HEIGHT),
+            ("amount", "CAT", "2", "2", "3000", PREVIEW_EXPIRY_HEIGHT),
+            ("nonce", "CAT", "1", "3", "3000", PREVIEW_EXPIRY_HEIGHT),
+            ("price", "CAT", "1", "2", "3001", PREVIEW_EXPIRY_HEIGHT),
+            ("expiry", "CAT", "1", "2", "3000", PREVIEW_EXPIRY_HEIGHT + 1),
         ] {
-            let reviewed = catecash_standing_sale_writer::encode_intent_record(
+            let changed = catecash_standing_sale_writer::encode_intent_record(
                 ticker, amount, nonce, price, expiry,
             )
-            .expect("the changed terms encode");
-            assert!(
-                fixture
-                    .verify(&fixture.raw, &reviewed, &fixture.seller, PREVIEW_ANCHOR_ZAT)
-                    .is_err()
-            );
+            .expect("each alternate term is valid on its own");
+            let raw = PreviewFixture::sign(&fixture.funding, &changed, PREVIEW_ANCHOR_ZAT);
+            fixture.assert_mismatch(&raw, case);
         }
-        assert!(
-            fixture
-                .verify(&[], &fixture.record, &fixture.seller, PREVIEW_ANCHOR_ZAT)
-                .is_err()
-        );
+        assert!(fixture.verify(&[]).is_err());
     }
 
     #[test]
     fn preview_rejects_changed_anchor_value_and_recipient() {
-        let fixture = PreviewFixture::new();
-        assert!(
-            fixture
-                .verify(
-                    &fixture.raw,
-                    &fixture.record,
-                    &fixture.seller,
-                    PREVIEW_ANCHOR_ZAT + 1
-                )
-                .is_err()
-        );
-        let other = secp256k1::SecretKey::from_secret_bytes([5; 32])
-            .expect("the other fixture scalar is valid");
-        let other_seller =
-            TransparentAddress::from_pubkey(&secp256k1::PublicKey::from_secret_key(&other));
-        assert!(
-            fixture
-                .verify(
-                    &fixture.raw,
-                    &fixture.record,
-                    &other_seller,
-                    PREVIEW_ANCHOR_ZAT
-                )
-                .is_err()
-        );
+        let mut fixture = PreviewFixture::new(PREVIEW_FUNDING_ZAT);
+        for anchor in [PREVIEW_ANCHOR_ZAT - 1, PREVIEW_ANCHOR_ZAT + 1] {
+            let raw = PreviewFixture::sign(&fixture.funding, &fixture.record, anchor);
+            fixture.assert_mismatch(&raw, "signed anchor amount");
+        }
+        fixture.seller = TransparentAddress::PublicKeyHash([5; 20]);
+        fixture.assert_mismatch(&fixture.raw, "reviewed seller");
+    }
+
+    #[test]
+    fn preview_rejects_tampered_anchor_outputs_with_and_without_change() {
+        for funding in [PREVIEW_FUNDING_ZAT, PREVIEW_ANCHOR_ZAT + PREVIEW_FEE_ZAT] {
+            let mut fixture = PreviewFixture::new(funding);
+            assert!(fixture.verify(&fixture.raw).is_ok());
+            assert_eq!(fixture.alter_outputs(|_| {}), fixture.raw);
+
+            fixture.anchor -= 1;
+            fixture.assert_mismatch(&fixture.raw, "reviewed anchor amount");
+            fixture.anchor = PREVIEW_ANCHOR_ZAT;
+
+            let redirected = fixture.alter_outputs(|outputs| {
+                let other = TransparentAddress::PublicKeyHash([5; 20]);
+                outputs[1] = TxOut::new(outputs[1].value(), other.script().into());
+            });
+            fixture.assert_mismatch(&redirected, "wrong anchor recipient");
+
+            let malformed = fixture.alter_outputs(|outputs| {
+                let mut script = outputs[1].script_pubkey().clone();
+                script.0.0.truncate(4);
+                outputs[1] = TxOut::new(outputs[1].value(), script);
+            });
+            fixture.assert_mismatch(&malformed, "truncated anchor key hash");
+
+            let missing = fixture.alter_outputs(|outputs| {
+                outputs.remove(1);
+            });
+            fixture.assert_mismatch(&missing, "missing anchor");
+
+            let misplaced = fixture.alter_outputs(|outputs| {
+                outputs.swap(1, if fixture.change == 0 { 0 } else { 2 });
+            });
+            fixture.assert_mismatch(&misplaced, "wrong anchor index");
+        }
+    }
+
+    #[test]
+    fn preview_checks_change_amount_destination_and_presence() {
+        let fixture = PreviewFixture::new(PREVIEW_FUNDING_ZAT);
+        let redirected = fixture.alter_outputs(|outputs| {
+            let other = TransparentAddress::PublicKeyHash([5; 20]);
+            outputs[2] = TxOut::new(outputs[2].value(), other.script().into());
+        });
+        fixture.assert_mismatch(&redirected, "change paid to another address");
+        let wrong_amount = fixture.alter_outputs(|outputs| {
+            let amount = Zatoshis::from_u64(fixture.change - 1)
+                .expect("the fixture change exceeds one catemoto");
+            outputs[2] = TxOut::new(amount, outputs[2].script_pubkey().clone());
+        });
+        fixture.assert_mismatch(&wrong_amount, "incorrect change amount");
+        let missing = fixture.alter_outputs(|outputs| {
+            outputs.remove(2);
+        });
+        fixture.assert_mismatch(&missing, "missing change");
+
+        let exact = PreviewFixture::new(PREVIEW_ANCHOR_ZAT + PREVIEW_FEE_ZAT);
+        assert_eq!(exact.change, 0);
+        assert!(exact.verify(&exact.raw).is_ok());
+        let extra = exact.alter_outputs(|outputs| {
+            outputs.push(TxOut::new(Zatoshis::ZERO, exact.seller.script().into()));
+        });
+        exact.assert_mismatch(&extra, "unexpected change output");
+    }
+
+    #[test]
+    fn preview_checks_funding_and_fee_before_returning_signed_bytes() {
+        let mut fixture = PreviewFixture::new(PREVIEW_FUNDING_ZAT);
+        fixture.change -= 1;
+        fixture.assert_mismatch(&fixture.raw, "incorrect reported change");
+        fixture.change += 1;
+        fixture.funding.value_zat -= 1;
+        fixture.assert_mismatch(&fixture.raw, "incorrect funding value");
+        fixture.funding.value_zat = PREVIEW_ANCHOR_ZAT + PREVIEW_FEE_ZAT - 1;
+        assert!(matches!(
+            fixture.verify(&fixture.raw),
+            Err(WalletError::Dex(DexSigningError::InsufficientFunds))
+        ));
+        for (anchor, fee) in [(u64::MAX, 1), (1_000, u64::MAX), (1_000, 0), (999, 1)] {
+            assert!(matches!(
+                intent_required(anchor, fee),
+                Err(DexSigningError::InvalidTerms)
+            ));
+        }
+        assert_eq!(intent_required(u64::MAX - 1, 1).ok(), Some(u64::MAX));
     }
 
     #[test]

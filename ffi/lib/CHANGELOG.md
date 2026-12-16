@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `cate20_dex_preview_intent` builds a signed Devnet seller intent and returns
   its reviewed sale terms, exact decimal catemoto amounts, selected funding input,
-  change, and transaction bytes after checking the signed record and seller anchor.
+  change, and transaction bytes after checking the signed record and seller outputs.
+  Its tagged result distinguishes a signed preview from invalid terms, stale
+  wallet data, and insufficient confirmed funds.
 - `cate20_dex_build_intent` returns a wallet-signed Devnet intent transaction for DEX submission.
 - `cate20_dex_sign_offer` validates an accepted Devnet intent response and signs the seller offer with wallet-owned keys.
 - `cate20_dex_complete_fill` checks the accepted intent and signed offer against
