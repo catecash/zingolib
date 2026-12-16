@@ -18,8 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   At confirmation the wallet rechecks the signed terms, transaction expiry,
   current fee and spendability of the reviewed seller output.
   `dex_intent_txid` identifies the signed transaction before broadcast.
-  Seller signing rejects an intent at its
-  expiry height, matching the DEX readiness rule. Buyer completion checks the
+  Seller signing verifies the reviewed anchor amount, both confirmed inputs,
+  and the current relay block before expiry. Buyer completion checks the
   seller account hash against the accepted intent. Signing errors for stale
   chain data, expired intents, spent inputs, invalid signatures, and
   insufficient confirmed funds have typed variants.

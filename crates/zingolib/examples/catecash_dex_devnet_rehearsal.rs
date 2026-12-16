@@ -293,7 +293,7 @@ async fn run() -> Result<(), String> {
             .wallet()
             .read()
             .await
-            .sign_dex_offer(SELLER, &accepted)
+            .sign_dex_offer(SELLER, &accepted, 2_000)
             .map_err(|error| error.to_string())?;
         request("/dex/offers", Some(&json!({ "offer": offer })))?;
         println!("Rust wallet signed offer: {txid}");

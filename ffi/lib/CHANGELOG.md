@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cate20_dex_validate_intent` returns a typed confirmation status for a
   reviewed preview using current wallet data and the relay tip.
 - `cate20_dex_build_intent` returns a wallet-signed Devnet intent transaction for DEX submission.
-- `cate20_dex_sign_offer` validates an accepted Devnet intent response and signs the seller offer with wallet-owned keys.
+- `cate20_dex_sign_offer` requires the saved decimal `reviewedAnchorCatemoto`
+  alongside the accepted Devnet intent and signs the verified seller inputs with wallet-owned keys.
 - `cate20_dex_complete_fill` checks the accepted intent and signed offer against
   the indexer, signs with wallet-owned buyer funds, and returns `{ buyer, rawHex }`
   for DEX submission.

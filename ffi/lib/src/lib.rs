@@ -4481,6 +4481,7 @@ pub fn cate20_dex_preview_intent(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadyDexIntent {
+    reviewed_anchor_catemoto: Option<String>,
     network: String,
     id: String,
     txid: String,
@@ -4507,7 +4508,13 @@ fn accepted_dex_intent(
         |_| ZingolibError::DexInvalidTerms,
         "invalid DEX intent response",
     ))?;
-    if intent.status == "expired" {
+    validate_ready_intent(intent)
+}
+
+fn validate_ready_intent(
+    intent: ReadyDexIntent,
+) -> Result<wallet::transparent::DexIntentAcceptance, ZingolibError> {
+    if intent.status == "expired" || intent.tip >= intent.expiry_height {
         return Err(ZingolibError::DexIntentExpired);
     }
     if intent.network != "devnet"
@@ -4516,7 +4523,7 @@ fn accepted_dex_intent(
         || intent.id != format!("{}:1", intent.txid)
         || intent.accepted_height < intent.intent_activation_height
         || intent.accepted_height >= intent.expiry_height
-        || intent.tip < intent.scanned_height
+        || intent.tip != intent.scanned_height
     {
         return Err(ZingolibError::DexInvalidTerms);
     }
@@ -4541,8 +4548,16 @@ pub fn cate20_dex_sign_offer(
     source: String,
     ready_intent_json: String,
 ) -> Result<String, ZingolibError> {
-    let accepted = accepted_dex_intent(&ready_intent_json)?;
-    let offer = with_wallet(|wallet| wallet.sign_dex_offer(&source, &accepted))?
+    let intent: ReadyDexIntent =
+        serde_json::from_str(&ready_intent_json).map_err(|_| ZingolibError::DexInvalidTerms)?;
+    let anchor = dex_anchor_catemoto(
+        intent
+            .reviewed_anchor_catemoto
+            .as_deref()
+            .ok_or(ZingolibError::DexInvalidTerms)?,
+    )?;
+    let accepted = validate_ready_intent(intent)?;
+    let offer = with_wallet(|wallet| wallet.sign_dex_offer(&source, &accepted, anchor))?
         .map_err(dex_wallet_error)?;
     serde_json::to_string(&offer).map_err(in_context(
         ZingolibError::Wallet,
@@ -4709,10 +4724,24 @@ mod cate20_dex_contract_tests {
             ("network", serde_json::json!("mainnet")),
             ("priceCatemoto", serde_json::json!("03000")),
             ("anchorVout", serde_json::json!(0)),
+            ("tip", serde_json::json!(61)),
+            ("expiryHeight", serde_json::json!(60)),
         ] {
             let mut changed = response.clone();
             changed[field] = bad;
             assert!(accepted_dex_intent(&changed.to_string()).is_err());
+        }
+        for anchor in [
+            serde_json::Value::Null,
+            serde_json::json!("02"),
+            serde_json::json!("1.5"),
+        ] {
+            let mut changed = response.clone();
+            changed["reviewedAnchorCatemoto"] = anchor;
+            assert!(matches!(
+                super::cate20_dex_sign_offer("seller".into(), changed.to_string()),
+                Err(super::ZingolibError::DexInvalidTerms)
+            ));
         }
         let mut expired = response.clone();
         expired["status"] = serde_json::json!("expired");
