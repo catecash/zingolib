@@ -1,5 +1,13 @@
 # Catecash DEX native signing errors
 
+## Seller confirmation
+
+`cate20_dex_validate_intent` reads the wallet and checks the reviewed transaction.
+Only `Valid` permits submission. `FeeChanged`, `InputUnavailable`, and
+`TransactionExpired` require a replacement preview and another confirmation.
+`IntentExpired`, `InvalidTerms`, and `StaleWalletData` require updated terms
+or wallet data. The caller also checks the latest relay nonce and balance.
+
 ## Seller intent preview
 
 `cate20_dex_preview_intent` returns `Cate20DexPreviewResult`. The Swift bridge

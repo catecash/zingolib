@@ -779,7 +779,50 @@ fn preview_result(
     Ok(Cate20DexPreviewResult::Error { code })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Cate20DexValidation {
+    Valid,
+    FeeChanged,
+    InputUnavailable,
+    TransactionExpired,
+    InvalidTerms,
+    StaleWalletData,
+    IntentExpired,
+}
+
 impl Cate20DexIntentPreview {
+    fn reviewed_transaction(&self) -> Result<wallet::transparent::DexIntentPreview, ZingolibError> {
+        use wallet::transparent::{DexCoin, DexIntentPreview};
+        fn value(s: &str) -> Result<u64, ZingolibError> {
+            s.parse::<u64>()
+                .ok()
+                .filter(|v| v.to_string() == s)
+                .ok_or(ZingolibError::DexInvalidTerms)
+        }
+        let anchor_zat = value(&self.anchor_catemoto)?;
+        let fee_zat = value(&self.fee_catemoto)?;
+        if self.anchor_vout != 1
+            || anchor_zat.checked_add(fee_zat) != Some(value(&self.required_catemoto)?)
+        {
+            return Err(ZingolibError::DexInvalidTerms);
+        }
+        let txid = txid_from_hex_encoded_str(&self.funding_txid)
+            .map_err(|_| ZingolibError::DexInvalidTerms)?;
+        Ok(DexIntentPreview {
+            raw: hex::decode(&self.raw_hex).map_err(|_| ZingolibError::DexInvalidTerms)?,
+            fee_zat,
+            anchor_zat,
+            funding: DexCoin {
+                txid: *txid.as_ref(),
+                vout: self.funding_vout,
+                value_zat: value(&self.funding_catemoto)?,
+                pubkey: vec![],
+                script_sig: vec![],
+            },
+            change_zat: value(&self.change_catemoto)?,
+        })
+    }
+
     pub fn from_parts(
         raw_hex: String,
         seller: String,
@@ -879,6 +922,18 @@ mod cate20_dex_intent_preview_tests {
             change.into(),
             100,
         )
+    }
+
+    #[test]
+    fn validation_rejects_changed_required_total_and_anchor_index() -> Result<(), ZingolibError> {
+        let mut reviewed = preview("1", "1000", "2000", "3000", "0")?;
+        assert_eq!(reviewed.reviewed_transaction()?.funding.value_zat, 3000);
+        reviewed.anchor_vout = 2;
+        assert!(reviewed.reviewed_transaction().is_err());
+        reviewed.anchor_vout = 1;
+        reviewed.required_catemoto = "3001".into();
+        assert!(reviewed.reviewed_transaction().is_err());
+        Ok(())
     }
 
     #[test]
@@ -4319,6 +4374,47 @@ pub fn cate20_dex_build_intent(
                 )
                 .map_err(dex_wallet_error)
         })
+    })
+}
+
+#[uniffi::export]
+pub fn cate20_dex_validate_intent(
+    preview: Cate20DexIntentPreview,
+    relay_tip: u32,
+) -> Result<Cate20DexValidation, ZingolibError> {
+    use Cate20DexValidation as Status;
+    use wallet::transparent::IntentValidation;
+    let Ok(reviewed) = preview.reviewed_transaction() else {
+        return Ok(Status::InvalidTerms);
+    };
+    let result = with_initialized_lightclient_read(|lightclient| {
+        RT.block_on(async {
+            lightclient
+                .wallet()
+                .read()
+                .await
+                .validate_dex_intent(
+                    &preview.seller,
+                    &preview.ticker,
+                    &preview.amount,
+                    &preview.nonce,
+                    &preview.price_catemoto,
+                    preview.expiry_height,
+                    relay_tip,
+                    &reviewed,
+                )
+                .map_err(preview_wallet_error)
+        })
+    });
+    Ok(match result {
+        Ok(IntentValidation::Valid) => Status::Valid,
+        Ok(IntentValidation::FeeChanged) => Status::FeeChanged,
+        Ok(IntentValidation::InputUnavailable) => Status::InputUnavailable,
+        Ok(IntentValidation::TransactionExpired) => Status::TransactionExpired,
+        Err(ZingolibError::DexInvalidTerms) => Status::InvalidTerms,
+        Err(ZingolibError::DexStaleChain) => Status::StaleWalletData,
+        Err(ZingolibError::DexIntentExpired) => Status::IntentExpired,
+        Err(error) => return Err(error),
     })
 }
 
