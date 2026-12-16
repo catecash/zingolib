@@ -129,6 +129,36 @@ pub enum ZingolibError {
     Mixnet(String),
     #[error("Error: wallet chain mismatch: {0}")]
     WalletChainMismatch(String),
+    #[error("DEX terms are invalid")]
+    DexInvalidTerms,
+    #[error("DEX chain data is stale")]
+    DexStaleChain,
+    #[error("DEX intent is missing")]
+    DexIntentMissing,
+    #[error("DEX intent has expired")]
+    DexIntentExpired,
+    #[error("DEX input is spent")]
+    DexSpentInput,
+    #[error("DEX signature is invalid")]
+    DexInvalidSignature,
+    #[error("confirmed buyer funds are insufficient")]
+    DexInsufficientFunds,
+}
+
+fn dex_wallet_error(error: WalletError) -> ZingolibError {
+    use wallet::error::DexSigningError;
+    match error {
+        WalletError::Dex(DexSigningError::InvalidTerms) => ZingolibError::DexInvalidTerms,
+        WalletError::Dex(DexSigningError::StaleChain) => ZingolibError::DexStaleChain,
+        WalletError::Dex(DexSigningError::IntentMissing) => ZingolibError::DexIntentMissing,
+        WalletError::Dex(DexSigningError::IntentExpired) => ZingolibError::DexIntentExpired,
+        WalletError::Dex(DexSigningError::SpentInput) => ZingolibError::DexSpentInput,
+        WalletError::Dex(DexSigningError::InvalidSignature(_)) => {
+            ZingolibError::DexInvalidSignature
+        }
+        WalletError::Dex(DexSigningError::InsufficientFunds) => ZingolibError::DexInsufficientFunds,
+        other => ZingolibError::Wallet(other.to_string()),
+    }
 }
 
 /// The separator between two layers of a rendered cause chain, and the one
@@ -263,6 +293,7 @@ fn ffi_error(e: LightClientError) -> ZingolibError {
             ZingolibError::Indexer(text)
         }
         LightClientError::FileError(_) => ZingolibError::Save(text),
+        LightClientError::WalletError(error @ WalletError::Dex(_)) => dex_wallet_error(error),
         LightClientError::WalletError(_) => ZingolibError::Wallet(text),
         LightClientError::Offline => ZingolibError::Offline,
         LightClientError::PriceError(_) => ZingolibError::Read(text),
@@ -691,6 +722,283 @@ fn parse_regtest_activation_heights(spec: &str) -> Result<ActivationHeights, Str
 pub struct SyncSettings {
     pub performance_level: String,
     pub min_confirmations: u32,
+}
+
+/// The selected input covers required_catemoto = anchor_catemoto + fee_catemoto,
+/// with the remainder paid to the seller as change_catemoto or "0" for exact funding.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Cate20DexIntentPreview {
+    pub raw_hex: String,
+    pub seller: String,
+    pub ticker: String,
+    pub amount: String,
+    pub nonce: String,
+    pub price_catemoto: String,
+    pub fee_catemoto: String,
+    pub anchor_catemoto: String,
+    pub required_catemoto: String,
+    pub funding_txid: String,
+    pub funding_vout: u32,
+    pub funding_catemoto: String,
+    pub change_catemoto: String,
+    pub expiry_height: u32,
+    pub anchor_vout: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Cate20DexPreviewError {
+    InvalidTerms,
+    StaleWalletData,
+    InsufficientFunds,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Cate20DexPreviewResult {
+    Preview { preview: Cate20DexIntentPreview },
+    Error { code: Cate20DexPreviewError },
+}
+
+fn preview_wallet_error(error: WalletError) -> ZingolibError {
+    match error {
+        WalletError::NoSyncData | WalletError::SyncIncomplete => ZingolibError::DexStaleChain,
+        other => dex_wallet_error(other),
+    }
+}
+
+fn preview_result(
+    result: Result<Cate20DexIntentPreview, ZingolibError>,
+) -> Result<Cate20DexPreviewResult, ZingolibError> {
+    use Cate20DexPreviewError as Code;
+    let code = match result {
+        Ok(preview) => return Ok(Cate20DexPreviewResult::Preview { preview }),
+        Err(ZingolibError::DexInvalidTerms | ZingolibError::DexIntentExpired) => Code::InvalidTerms,
+        Err(ZingolibError::DexStaleChain | ZingolibError::DexSpentInput) => Code::StaleWalletData,
+        Err(ZingolibError::DexInsufficientFunds) => Code::InsufficientFunds,
+        Err(error) => return Err(error),
+    };
+    Ok(Cate20DexPreviewResult::Error { code })
+}
+
+impl Cate20DexIntentPreview {
+    pub fn from_parts(
+        raw_hex: String,
+        seller: String,
+        ticker: String,
+        amount: String,
+        nonce: String,
+        price_catemoto: String,
+        fee_catemoto: String,
+        anchor_catemoto: String,
+        funding_txid: String,
+        funding_vout: u32,
+        funding_catemoto: String,
+        change_catemoto: String,
+        expiry_height: u32,
+    ) -> Result<Self, ZingolibError> {
+        fn decimal<T: std::str::FromStr>(text: &str) -> Result<T, ZingolibError> {
+            if text.is_empty()
+                || (text.len() > 1 && text.starts_with('0'))
+                || !text.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(ZingolibError::DexInvalidTerms);
+            }
+            text.parse().map_err(|_| ZingolibError::DexInvalidTerms)
+        }
+
+        let token_amount: u128 = decimal(&amount)?;
+        let token_nonce: u64 = decimal(&nonce)?;
+        let price: u64 = decimal(&price_catemoto)?;
+        let fee: u64 = decimal(&fee_catemoto)?;
+        let anchor: u64 = decimal(&anchor_catemoto)?;
+        let funding: u64 = decimal(&funding_catemoto)?;
+        let change: u64 = decimal(&change_catemoto)?;
+        let required = anchor
+            .checked_add(fee)
+            .ok_or(ZingolibError::DexInvalidTerms)?;
+        if token_amount == 0
+            || price == 0
+            || seller.is_empty()
+            || ticker.is_empty()
+            || ticker.len() > 8
+            || !ticker.bytes().all(|byte| byte.is_ascii_uppercase())
+            || fee == 0
+            || anchor < 1_000
+            || funding.checked_sub(required) != Some(change)
+            || expiry_height == 0
+            || raw_hex.is_empty()
+            || raw_hex.len() % 2 != 0
+            || !raw_hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || funding_txid.len() != 64
+            || !funding_txid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(ZingolibError::DexInvalidTerms);
+        }
+        Ok(Self {
+            raw_hex,
+            seller,
+            ticker,
+            amount: token_amount.to_string(),
+            nonce: token_nonce.to_string(),
+            price_catemoto: price.to_string(),
+            fee_catemoto: fee.to_string(),
+            anchor_catemoto: anchor.to_string(),
+            required_catemoto: required.to_string(),
+            funding_txid,
+            funding_vout,
+            funding_catemoto: funding.to_string(),
+            change_catemoto: change.to_string(),
+            expiry_height,
+            anchor_vout: 1,
+        })
+    }
+}
+
+#[cfg(test)]
+mod cate20_dex_intent_preview_tests {
+    use super::*;
+
+    fn preview(
+        price: &str,
+        fee: &str,
+        anchor: &str,
+        funding: &str,
+        change: &str,
+    ) -> Result<Cate20DexIntentPreview, ZingolibError> {
+        Cate20DexIntentPreview::from_parts(
+            "00".into(),
+            "seller-address".into(),
+            "CAT".into(),
+            "1".into(),
+            "2".into(),
+            price.into(),
+            fee.into(),
+            anchor.into(),
+            "ab".repeat(32),
+            0,
+            funding.into(),
+            change.into(),
+            100,
+        )
+    }
+
+    #[test]
+    fn tagged_preview_preserves_the_signed_record() -> Result<(), ZingolibError> {
+        let signed = preview("1", "1000", "2000", "3000", "0")?;
+        assert_eq!(
+            preview_result(Ok(signed.clone()))?,
+            Cate20DexPreviewResult::Preview { preview: signed }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_preview_classifies_wallet_errors() -> Result<(), ZingolibError> {
+        use Cate20DexPreviewError as Code;
+        use wallet::error::DexSigningError as Dex;
+        for (error, code) in [
+            (Dex::InvalidTerms.into(), Code::InvalidTerms),
+            (Dex::IntentExpired.into(), Code::InvalidTerms),
+            (WalletError::NoSyncData, Code::StaleWalletData),
+            (WalletError::SyncIncomplete, Code::StaleWalletData),
+            (Dex::StaleChain.into(), Code::StaleWalletData),
+            (Dex::SpentInput.into(), Code::StaleWalletData),
+            (Dex::InsufficientFunds.into(), Code::InsufficientFunds),
+        ] {
+            assert_eq!(
+                preview_result(Err(preview_wallet_error(error)))?,
+                Cate20DexPreviewResult::Error { code }
+            );
+        }
+        assert!(matches!(
+            preview_result(Err(ZingolibError::LightclientLockPoisoned)),
+            Err(ZingolibError::LightclientLockPoisoned)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_anchor_returns_a_tag_before_wallet_access() -> Result<(), ZingolibError> {
+        let outcome = cate20_dex_preview_intent(
+            "seller".into(),
+            "CAT".into(),
+            "1".into(),
+            "2".into(),
+            "1".into(),
+            100,
+            "999".into(),
+        )?;
+        assert_eq!(
+            outcome,
+            Cate20DexPreviewResult::Error {
+                code: Cate20DexPreviewError::InvalidTerms
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_catemoto_above_javascript_safe_integer() -> Result<(), ZingolibError> {
+        let funding = 9_007_199_254_740_993_u64;
+        let change = funding - 3_000;
+        let quote = preview(
+            "9007199254740993",
+            "1000",
+            "2000",
+            &funding.to_string(),
+            &change.to_string(),
+        )?;
+        assert_eq!(quote.price_catemoto, "9007199254740993");
+        assert_eq!(quote.funding_catemoto, funding.to_string());
+        assert_eq!(quote.change_catemoto, change.to_string());
+        assert_eq!(quote.required_catemoto, "3000");
+        assert_eq!(quote.anchor_vout, 1);
+        assert_eq!(quote.expiry_height, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_the_u64_boundary_and_rejects_overflow() -> Result<(), ZingolibError> {
+        let funding = u64::MAX;
+        let quote = preview(
+            "1",
+            "1000",
+            "1000",
+            &funding.to_string(),
+            &(funding - 2_000).to_string(),
+        )?;
+        assert_eq!(quote.funding_catemoto, funding.to_string());
+        assert!(preview("1", "1", &funding.to_string(), &funding.to_string(), "0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validates_exact_funding_and_the_reported_remainder() -> Result<(), ZingolibError> {
+        let exact = preview("1", "1000", "2000", "3000", "0")?;
+        assert_eq!(exact.required_catemoto, exact.funding_catemoto);
+        assert_eq!(exact.change_catemoto, "0");
+        for (fee, funding, change) in [
+            ("1000", "2999", "0"),
+            ("1001", "4000", "1000"),
+            ("1000", "4000", "999"),
+            ("1000", "4000", "1001"),
+            ("1000", "3000", "18446744073709551615"),
+        ] {
+            assert!(matches!(
+                preview("1", fee, "2000", funding, change),
+                Err(ZingolibError::DexInvalidTerms)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_decimal_amounts() {
+        for bad in ["", "01", "1.5", "-1", "18446744073709551616"] {
+            assert!(preview("1", bad, "2000", "3000", "0").is_err());
+        }
+        assert!(preview("0", "1000", "2000", "3000", "0").is_err());
+        assert!(preview("1", "1000", "2000", "3001", "0").is_err());
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -3969,6 +4277,20 @@ pub fn send_cate20_deploy(source: String, ticker: String) -> Result<String, Zing
     })
 }
 
+fn dex_anchor_catemoto(anchor_catemoto: &str) -> Result<u64, ZingolibError> {
+    if !anchor_catemoto
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+        || !anchor_catemoto.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ZingolibError::DexInvalidTerms);
+    }
+    anchor_catemoto
+        .parse::<u64>()
+        .map_err(|_| ZingolibError::DexInvalidTerms)
+}
+
 #[uniffi::export]
 pub fn cate20_dex_build_intent(
     source: String,
@@ -3979,18 +4301,7 @@ pub fn cate20_dex_build_intent(
     expiry_height: u32,
     anchor_catemoto: String,
 ) -> Result<String, ZingolibError> {
-    if !anchor_catemoto
-        .as_bytes()
-        .first()
-        .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
-        || !anchor_catemoto.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(ZingolibError::InvalidInput("invalid anchor amount".into()));
-    }
-    let anchor = anchor_catemoto.parse::<u64>().map_err(in_context(
-        ZingolibError::InvalidInput,
-        "invalid anchor amount",
-    ))?;
+    let anchor = dex_anchor_catemoto(&anchor_catemoto)?;
     with_initialized_lightclient_read(|lightclient| {
         RT.block_on(async {
             lightclient
@@ -4006,9 +4317,58 @@ pub fn cate20_dex_build_intent(
                     expiry_height,
                     anchor,
                 )
-                .map_err(|error| ZingolibError::Wallet(error.to_string()))
+                .map_err(dex_wallet_error)
         })
     })
+}
+
+#[uniffi::export]
+pub fn cate20_dex_preview_intent(
+    source: String,
+    ticker: String,
+    amount: String,
+    nonce: String,
+    price_catemoto: String,
+    expiry_height: u32,
+    anchor_catemoto: String,
+) -> Result<Cate20DexPreviewResult, ZingolibError> {
+    let anchor = match dex_anchor_catemoto(&anchor_catemoto) {
+        Ok(anchor) if anchor >= 1_000 => anchor,
+        _ => return preview_result(Err(ZingolibError::DexInvalidTerms)),
+    };
+    preview_result(with_initialized_lightclient_read(|lightclient| {
+        RT.block_on(async {
+            let preview = lightclient
+                .wallet()
+                .read()
+                .await
+                .preview_dex_intent(
+                    &source,
+                    &ticker,
+                    &amount,
+                    &nonce,
+                    &price_catemoto,
+                    expiry_height,
+                    anchor,
+                )
+                .map_err(preview_wallet_error)?;
+            Cate20DexIntentPreview::from_parts(
+                hex::encode(preview.raw),
+                source,
+                ticker,
+                amount,
+                nonce,
+                price_catemoto,
+                preview.fee_zat.to_string(),
+                preview.anchor_zat.to_string(),
+                zcash_protocol::TxId::from_bytes(preview.funding.txid).to_string(),
+                preview.funding.vout,
+                preview.funding.value_zat.to_string(),
+                preview.change_zat.to_string(),
+                expiry_height,
+            )
+        })
+    }))
 }
 
 #[derive(Deserialize)]
@@ -4037,9 +4397,12 @@ fn accepted_dex_intent(
     json: &str,
 ) -> Result<wallet::transparent::DexIntentAcceptance, ZingolibError> {
     let intent: ReadyDexIntent = serde_json::from_str(json).map_err(in_context(
-        ZingolibError::InvalidInput,
+        |_| ZingolibError::DexInvalidTerms,
         "invalid DEX intent response",
     ))?;
+    if intent.status == "expired" {
+        return Err(ZingolibError::DexIntentExpired);
+    }
     if intent.network != "devnet"
         || intent.status != "accepted"
         || intent.anchor_vout != 1
@@ -4048,9 +4411,7 @@ fn accepted_dex_intent(
         || intent.accepted_height >= intent.expiry_height
         || intent.tip < intent.scanned_height
     {
-        return Err(ZingolibError::InvalidInput(
-            "DEX intent is not accepted".into(),
-        ));
+        return Err(ZingolibError::DexInvalidTerms);
     }
     wallet::transparent::DexIntentAcceptance::from_relay(
         &intent.txid,
@@ -4065,7 +4426,7 @@ fn accepted_dex_intent(
         &intent.scanned_hash,
         intent.confirmations,
     )
-    .map_err(|error| ZingolibError::InvalidInput(error.to_string()))
+    .map_err(|_| ZingolibError::DexInvalidTerms)
 }
 
 #[uniffi::export]
@@ -4075,16 +4436,133 @@ pub fn cate20_dex_sign_offer(
 ) -> Result<String, ZingolibError> {
     let accepted = accepted_dex_intent(&ready_intent_json)?;
     let offer = with_wallet(|wallet| wallet.sign_dex_offer(&source, &accepted))?
-        .map_err(|error| ZingolibError::Wallet(error.to_string()))?;
+        .map_err(dex_wallet_error)?;
     serde_json::to_string(&offer).map_err(in_context(
         ZingolibError::Wallet,
         "cannot encode signed DEX offer",
     ))
 }
 
+fn accepted_dex_buyer_offer(
+    ready_intent_json: &str,
+    signed_offer_json: &str,
+) -> Result<
+    (
+        wallet::transparent::DexIntentAcceptance,
+        wallet::transparent::SignedIntentOffer,
+    ),
+    ZingolibError,
+> {
+    let accepted = accepted_dex_intent(ready_intent_json)?;
+    let offer: wallet::transparent::SignedIntentOffer =
+        serde_json::from_str(signed_offer_json).map_err(|_| ZingolibError::DexInvalidTerms)?;
+    let txid: [u8; 32] = hex::decode(accepted.txid.to_string())
+        .map_err(|_| ZingolibError::DexInvalidTerms)?
+        .try_into()
+        .map_err(|_| ZingolibError::DexInvalidTerms)?;
+    let expiry = u32::from_be_bytes(
+        accepted.record[47..51]
+            .try_into()
+            .map_err(|_| ZingolibError::DexInvalidTerms)?,
+    );
+    if offer.intent_txid != txid
+        || offer.intent_record != accepted.record
+        || offer.expiry_height != expiry
+    {
+        return Err(ZingolibError::DexInvalidTerms);
+    }
+    Ok((accepted, offer))
+}
+
+#[uniffi::export]
+pub fn cate20_dex_complete_fill(
+    source: String,
+    ready_intent_json: String,
+    signed_offer_json: String,
+) -> Result<String, ZingolibError> {
+    cate20_dex_complete_fill_with_fee_option(source, ready_intent_json, signed_offer_json, None)
+}
+
+#[uniffi::export]
+pub fn cate20_dex_complete_fill_with_fee(
+    source: String,
+    ready_intent_json: String,
+    signed_offer_json: String,
+    fee_catemoto: u64,
+) -> Result<String, ZingolibError> {
+    cate20_dex_complete_fill_with_fee_option(
+        source,
+        ready_intent_json,
+        signed_offer_json,
+        Some(fee_catemoto),
+    )
+}
+
+fn cate20_dex_complete_fill_with_fee_option(
+    source: String,
+    ready_intent_json: String,
+    signed_offer_json: String,
+    fee_override: Option<u64>,
+) -> Result<String, ZingolibError> {
+    let (accepted, offer) = accepted_dex_buyer_offer(&ready_intent_json, &signed_offer_json)?;
+    let fill = with_initialized_lightclient_read(|lightclient| {
+        RT.block_on(async {
+            lightclient
+                .complete_dex_fill_with_fee(&source, &accepted, &offer, fee_override)
+                .await
+                .map_err(ffi_error)
+        })
+    })?;
+    serde_json::to_string(&fill).map_err(in_context(
+        ZingolibError::Wallet,
+        "cannot encode completed DEX fill",
+    ))
+}
+
 #[cfg(test)]
 mod cate20_dex_contract_tests {
-    use super::accepted_dex_intent;
+    use super::{accepted_dex_buyer_offer, accepted_dex_intent, dex_wallet_error, ffi_error};
+
+    #[test]
+    fn dex_wallet_failures_keep_stable_ffi_variants() {
+        use super::ZingolibError;
+        use zingolib::lightclient::error::LightClientError;
+        use zingolib::wallet::error::{DexSigningError, WalletError};
+
+        let cases: [(DexSigningError, fn(ZingolibError) -> bool); 7] = [
+            (DexSigningError::InvalidTerms, |error| {
+                matches!(error, ZingolibError::DexInvalidTerms)
+            }),
+            (DexSigningError::StaleChain, |error| {
+                matches!(error, ZingolibError::DexStaleChain)
+            }),
+            (DexSigningError::IntentMissing, |error| {
+                matches!(error, ZingolibError::DexIntentMissing)
+            }),
+            (DexSigningError::IntentExpired, |error| {
+                matches!(error, ZingolibError::DexIntentExpired)
+            }),
+            (DexSigningError::SpentInput, |error| {
+                matches!(error, ZingolibError::DexSpentInput)
+            }),
+            (
+                DexSigningError::InvalidSignature("bad signature".into()),
+                |error| matches!(error, ZingolibError::DexInvalidSignature),
+            ),
+            (DexSigningError::InsufficientFunds, |error| {
+                matches!(error, ZingolibError::DexInsufficientFunds)
+            }),
+        ];
+        for (failure, matches_code) in cases {
+            assert!(matches_code(dex_wallet_error(WalletError::Dex(failure))));
+        }
+        assert!(matches!(
+            ffi_error(LightClientError::WalletError(WalletError::Dex(
+                DexSigningError::SpentInput
+            ))),
+            ZingolibError::DexSpentInput
+        ));
+    }
 
     #[test]
     fn only_an_accepted_relay_response_reaches_signing() {
@@ -4129,6 +4607,101 @@ mod cate20_dex_contract_tests {
             changed[field] = bad;
             assert!(accepted_dex_intent(&changed.to_string()).is_err());
         }
+        let mut expired = response.clone();
+        expired["status"] = serde_json::json!("expired");
+        assert!(matches!(
+            accepted_dex_intent(&expired.to_string()),
+            Err(super::ZingolibError::DexIntentExpired)
+        ));
+        assert!(matches!(
+            accepted_dex_intent("invalid JSON"),
+            Err(super::ZingolibError::DexInvalidTerms)
+        ));
+    }
+
+    #[test]
+    fn buyer_request_binds_the_signed_offer_to_the_accepted_intent() {
+        let txid = "ab".repeat(32);
+        let default_ready = serde_json::json!({
+            "network": "devnet",
+            "id": format!("{txid}:1"),
+            "txid": txid,
+            "anchorVout": 1,
+            "seller": "cd".repeat(20),
+            "ticker": "CAT",
+            "amount": "1",
+            "priceCatemoto": "3000",
+            "nonce": "2",
+            "expiryHeight": 100,
+            "acceptedHeight": 51,
+            "scannedHeight": 60,
+            "scannedHash": "ef".repeat(32),
+            "tip": 60,
+            "confirmations": 10,
+            "intentActivationHeight": 1,
+            "status": "accepted",
+        });
+        let ready = std::env::var("CATE20_READY_INTENT_FIXTURE")
+            .ok()
+            .map(|path| std::fs::read_to_string(path).expect("the DEX readiness fixture exists"))
+            .unwrap_or_else(|| default_ready.to_string());
+        let accepted = accepted_dex_intent(&ready).expect("the readiness response parses");
+        let coin = serde_json::json!({
+            "txid": vec![0u8; 32],
+            "vout": 0,
+            "value_zat": 2000,
+            "pubkey": vec![2u8; 33],
+            "script_sig": vec![1u8],
+        });
+        let default_offer = serde_json::json!({
+            "seller": [coin.clone(), coin],
+            "intent_txid": hex::decode(accepted.txid.to_string()).expect("the txid is hex"),
+            "intent_record": accepted.record,
+            "fill_record": vec![0u8; 43],
+            "payout_zat": 7000,
+            "expiry_height": 100,
+        });
+        let offer = std::env::var("CATE20_SIGNED_OFFER_FIXTURE")
+            .ok()
+            .map(|path| std::fs::read_to_string(path).expect("the wallet offer fixture exists"))
+            .unwrap_or_else(|| default_offer.to_string());
+        let (parsed, signed) = accepted_dex_buyer_offer(&ready, &offer)
+            .expect("the buyer accepts the signed offer from the accepted intent");
+        assert_eq!(signed.intent_record, parsed.record);
+        let mut changed: serde_json::Value =
+            serde_json::from_str(&offer).expect("the offer is JSON");
+        for field in ["intent_txid", "intent_record", "expiry_height"] {
+            let original = changed[field].clone();
+            changed[field] = match field {
+                "expiry_height" => serde_json::json!(101),
+                _ => {
+                    let mut bytes: Vec<u8> = serde_json::from_value(original.clone())
+                        .expect("the offer field is a byte array");
+                    bytes[0] ^= 1;
+                    serde_json::json!(bytes)
+                }
+            };
+            assert!(accepted_dex_buyer_offer(&ready, &changed.to_string()).is_err());
+            changed[field] = original;
+        }
+        assert!(accepted_dex_buyer_offer(&ready, "not JSON").is_err());
+        assert!(
+            super::cate20_dex_complete_fill("buyer".into(), ready.clone(), "not JSON".into())
+                .is_err()
+        );
+        assert!(
+            super::cate20_dex_complete_fill_with_fee(
+                "buyer".into(),
+                ready.clone(),
+                "not JSON".into(),
+                10_000
+            )
+            .is_err()
+        );
+        let mut expired: serde_json::Value =
+            serde_json::from_str(&ready).expect("the response is JSON");
+        expired["status"] = serde_json::json!("expired");
+        assert!(accepted_dex_buyer_offer(&expired.to_string(), &offer).is_err());
     }
 }
 
