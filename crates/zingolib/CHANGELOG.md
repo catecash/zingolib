@@ -21,7 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Seller signing verifies the reviewed anchor amount, both confirmed inputs,
   and the current relay block before expiry. Buyer completion checks the
   seller account hash against the accepted intent and selects a confirmed
-  buyer output. The signed fill includes its transaction ID and decimal
+  buyer output. Before returning a fill, the wallet requires completed sync,
+  verifies all three unspent outputs with the indexer, and checks that the
+  wallet, relay and indexer agree on the tip height and hash.
+  The signed fill includes its transaction ID and decimal
   strings for the fee, total buyer cost and change. Signing errors for stale
   chain data, expired intents, spent inputs, invalid signatures, and
   insufficient confirmed funds have typed variants.

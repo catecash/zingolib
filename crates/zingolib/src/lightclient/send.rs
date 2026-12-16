@@ -137,12 +137,35 @@ fn verify_dex_prevout(
     Ok(())
 }
 
+fn dex_tip_matches(
+    tip: &zl_netutils::lightwallet_protocol::BlockId,
+    height: u32,
+    hash: &str,
+) -> bool {
+    tip.height == u64::from(height)
+        && height > 0
+        && tip.hash.len() == 32
+        && hex::encode(tip.hash.iter().rev().copied().collect::<Vec<_>>()) == hash
+}
+
 fn dex_coin_is_unspent(
     coin: &catecash_standing_sale_writer::Coin,
     unspent: &zl_netutils::lightwallet_protocol::GetAddressUtxosReplyList,
+    address: &str,
+    tip: u32,
 ) -> bool {
+    let Ok(key) = secp256k1::PublicKey::from_slice(&coin.pubkey) else {
+        return false;
+    };
+    let script: zcash_transparent::address::Script =
+        zcash_transparent::address::TransparentAddress::from_pubkey(&key)
+            .script()
+            .into();
     unspent.address_utxos.iter().any(|utxo| {
-        utxo.txid == coin.txid
+        utxo.address == address
+            && utxo.script == script.0.0
+            && (1..=u64::from(tip)).contains(&utxo.height)
+            && utxo.txid == coin.txid
             && u32::try_from(utxo.index).ok() == Some(coin.vout)
             && u64::try_from(utxo.value_zat).ok() == Some(coin.value_zat)
     })
@@ -150,7 +173,7 @@ fn dex_coin_is_unspent(
 
 #[cfg(test)]
 mod dex_prevout_tests {
-    use super::{dex_coin_is_unspent, verify_dex_prevout};
+    use super::{dex_coin_is_unspent, dex_tip_matches, verify_dex_prevout};
     use crate::config::ChainType;
     use catecash_standing_sale_writer::{Coin, build_intent, encode_intent_record};
     use secp256k1::{PublicKey, SecretKey};
@@ -159,6 +182,17 @@ mod dex_prevout_tests {
     use zl_netutils::lightwallet_protocol::{
         GetAddressUtxosReply, GetAddressUtxosReplyList, RawTransaction,
     };
+
+    #[test]
+    fn buyer_requires_the_same_canonical_tip() {
+        let hash = (0u8..32).collect::<Vec<_>>();
+        let tip = zl_netutils::lightwallet_protocol::BlockId { height: 50, hash };
+        let display = hex::encode((0u8..32).rev().collect::<Vec<_>>());
+        assert!(dex_tip_matches(&tip, 50, &display));
+        assert!(!dex_tip_matches(&tip, 49, &display));
+        assert!(!dex_tip_matches(&tip, 51, &display));
+        assert!(!dex_tip_matches(&tip, 50, &"aa".repeat(32)));
+    }
 
     #[test]
     fn node_prevout_must_match_the_accepted_anchor() {
@@ -198,12 +232,36 @@ mod dex_prevout_tests {
                 address: "seller".into(),
                 txid: anchor.txid.to_vec(),
                 index: 1,
-                script: Vec::new(),
+                script: transaction
+                    .transparent_bundle()
+                    .expect("the signed intent has a transparent anchor")
+                    .vout[1]
+                    .script_pubkey()
+                    .0
+                    .0
+                    .clone(),
                 value_zat: ANCHOR as i64,
                 height: u64::from(TIP),
             }],
         };
-        assert!(dex_coin_is_unspent(&anchor, &unspent));
+        let matches =
+            |list: &GetAddressUtxosReplyList| dex_coin_is_unspent(&anchor, list, "seller", TIP);
+        assert!(matches(&unspent));
+        assert!(!matches(&GetAddressUtxosReplyList::default()));
+        assert!(!dex_coin_is_unspent(&anchor, &unspent, "other", TIP));
+        assert!(!dex_coin_is_unspent(&anchor, &unspent, "seller", TIP - 1));
+        let mut wrong = unspent.clone();
+        wrong.address_utxos[0].height = 0;
+        assert!(!matches(&wrong));
+        wrong = unspent.clone();
+        wrong.address_utxos[0].script.clear();
+        assert!(!matches(&wrong));
+        wrong = unspent.clone();
+        wrong.address_utxos[0].txid.reverse();
+        assert!(!matches(&wrong));
+        wrong = unspent.clone();
+        wrong.address_utxos[0].index = 2;
+        assert!(!matches(&wrong));
         assert!(
             verify_dex_prevout(
                 ChainType::CatecashDevnet,
@@ -215,7 +273,7 @@ mod dex_prevout_tests {
         );
         let mut changed = anchor.clone();
         changed.value_zat += 1;
-        assert!(!dex_coin_is_unspent(&changed, &unspent));
+        assert!(!dex_coin_is_unspent(&changed, &unspent, "seller", TIP));
         assert!(verify_dex_prevout(ChainType::CatecashDevnet, &changed, &raw, None).is_err());
         changed = anchor.clone();
         changed.vout = 0;
@@ -937,6 +995,18 @@ impl LightClient {
     ) -> Result<DexCompletedFill, LightClientError> {
         let (_, indexer) = self.network.connected().ok_or(LightClientError::Offline)?;
         let mut indexer = indexer.clone();
+        if self
+            .latest_sync_status()
+            .is_none_or(|status| !status.is_complete())
+        {
+            return Err(WalletError::Dex(DexSigningError::StaleChain).into());
+        }
+        let fill = self.wallet().read().await.build_dex_fill_with_fee(
+            source,
+            accepted,
+            offer,
+            fee_override,
+        )?;
         let seller_public = secp256k1::PublicKey::from_slice(&offer.seller[0].pubkey)
             .map_err(|_| WalletError::TransparentBuild("invalid seller public key".into()))?;
         let seller_address =
@@ -946,15 +1016,23 @@ impl LightClient {
         let unspent = indexer
             .get_address_utxos(
                 GetAddressUtxosArg {
-                    addresses: vec![encoded_seller],
+                    addresses: vec![encoded_seller.clone(), source.to_owned()],
                     start_height: 0,
                     max_entries: 0,
                 },
                 DEFAULT_REQUEST_TIMEOUT,
             )
             .await?;
+        if !dex_coin_is_unspent(&fill.buyer, &unspent, source, accepted.scanned_height) {
+            return Err(WalletError::Dex(DexSigningError::SpentInput).into());
+        }
         for (position, seller_coin) in offer.seller.iter().enumerate() {
-            if !dex_coin_is_unspent(seller_coin, &unspent) {
+            if !dex_coin_is_unspent(
+                seller_coin,
+                &unspent,
+                &encoded_seller,
+                accepted.scanned_height,
+            ) {
                 return Err(WalletError::Dex(DexSigningError::SpentInput).into());
             }
             let transaction = indexer
@@ -971,11 +1049,11 @@ impl LightClient {
                 (position == 0).then_some((accepted.record.as_slice(), accepted.accepted_height));
             verify_dex_prevout(self.chain_type(), seller_coin, &transaction, intent)?;
         }
-        self.wallet()
-            .read()
-            .await
-            .build_dex_fill_with_fee(source, accepted, offer, fee_override)
-            .map_err(Into::into)
+        let tip = indexer.get_latest_block(DEFAULT_REQUEST_TIMEOUT).await?;
+        if !dex_tip_matches(&tip, accepted.scanned_height, &accepted.scanned_hash) {
+            return Err(WalletError::Dex(DexSigningError::StaleChain).into());
+        }
+        Ok(fill)
     }
 
     async fn send_token_record(
