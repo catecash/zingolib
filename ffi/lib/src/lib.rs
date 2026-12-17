@@ -4517,7 +4517,7 @@ fn validate_ready_intent(
     if intent.status == "expired" || intent.tip >= intent.expiry_height {
         return Err(ZingolibError::DexIntentExpired);
     }
-    if intent.network != "devnet"
+    if !matches!(intent.network.as_str(), "devnet" | "testnet")
         || intent.status != "accepted"
         || intent.anchor_vout != 1
         || intent.id != format!("{}:1", intent.txid)
@@ -4527,7 +4527,8 @@ fn validate_ready_intent(
     {
         return Err(ZingolibError::DexInvalidTerms);
     }
-    wallet::transparent::DexIntentAcceptance::from_relay(
+    wallet::transparent::DexIntentAcceptance::from_relay_for_network(
+        &intent.network,
         &intent.txid,
         &intent.seller,
         &intent.ticker,
@@ -4719,6 +4720,11 @@ mod cate20_dex_contract_tests {
             accepted_dex_intent(&response.to_string()).expect("the relay response is accepted");
         assert_eq!(accepted.confirmations, 10);
         assert_eq!(&accepted.record[..7], b"CATS\x02\x01\x01");
+        let mut testnet = response.clone();
+        testnet["network"] = serde_json::json!("testnet");
+        let accepted_testnet = accepted_dex_intent(&testnet.to_string())
+            .expect("the Testnet relay fields form a valid intent");
+        assert_eq!(&accepted_testnet.record[..7], b"CATS\x02\x01\x02");
         for (field, bad) in [
             ("status", serde_json::json!("expired")),
             ("network", serde_json::json!("mainnet")),

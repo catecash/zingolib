@@ -38,6 +38,27 @@ use super::LightWallet;
 use super::error::{DexSigningError, KeyError, WalletError};
 use crate::wallet::utils;
 
+const DEVNET_INTENT_TAG: u8 = 1;
+const TESTNET_INTENT_TAG: u8 = 2;
+const INTENT_NETWORK_TAG_OFFSET: usize = 6;
+const INTENT_RECORD_LEN: usize = 51;
+
+fn dex_intent_tag(chain: crate::config::ChainType) -> Result<u8, DexSigningError> {
+    match chain {
+        crate::config::ChainType::CatecashDevnet => Ok(DEVNET_INTENT_TAG),
+        crate::config::ChainType::CatecashTestnet => Ok(TESTNET_INTENT_TAG),
+        _ => Err(DexSigningError::InvalidTerms),
+    }
+}
+
+fn dex_intent_tag_for_name(network: &str) -> Result<u8, DexSigningError> {
+    match network {
+        "devnet" => Ok(DEVNET_INTENT_TAG),
+        "testnet" => Ok(TESTNET_INTENT_TAG),
+        _ => Err(DexSigningError::InvalidTerms),
+    }
+}
+
 #[derive(Clone)]
 pub struct DexIntentAcceptance {
     pub txid: TxId,
@@ -101,9 +122,42 @@ impl DexIntentAcceptance {
         scanned_hash: &str,
         confirmations: u32,
     ) -> Result<Self, WalletError> {
+        Self::from_relay_for_network(
+            "devnet",
+            txid,
+            seller,
+            ticker,
+            amount,
+            nonce,
+            price_catemoto,
+            expiry_height,
+            accepted_height,
+            scanned_height,
+            scanned_hash,
+            confirmations,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_relay_for_network(
+        network: &str,
+        txid: &str,
+        seller: &str,
+        ticker: &str,
+        amount: &str,
+        nonce: &str,
+        price_catemoto: &str,
+        expiry_height: u32,
+        accepted_height: u32,
+        scanned_height: u32,
+        scanned_hash: &str,
+        confirmations: u32,
+    ) -> Result<Self, WalletError> {
         let txid = crate::utils::conversion::txid_from_hex_encoded_str(txid)
             .map_err(WalletError::ConversionFailed)?;
-        let record = catecash_standing_sale_writer::encode_intent_record(
+        let tag = dex_intent_tag_for_name(network)?;
+        let record = catecash_standing_sale_writer::encode_intent_record_for_network(
+            tag,
             ticker,
             amount,
             nonce,
@@ -626,10 +680,9 @@ impl LightWallet {
         price_catemoto: &str,
         expiry_height: u32,
     ) -> Result<IntentContext, WalletError> {
-        if self.chain_type != crate::config::ChainType::CatecashDevnet {
-            return Err(DexSigningError::InvalidTerms.into());
-        }
-        let record = catecash_standing_sale_writer::encode_intent_record(
+        let tag = dex_intent_tag(self.chain_type)?;
+        let record = catecash_standing_sale_writer::encode_intent_record_for_network(
+            tag,
             ticker,
             amount,
             nonce,
@@ -816,13 +869,16 @@ impl LightWallet {
         accepted: &DexIntentAcceptance,
         current_height: u32,
     ) -> Result<(), WalletError> {
-        if accepted.record.len() != 51
+        if accepted.record.len() != INTENT_RECORD_LEN
             || accepted.accepted_height == 0
             || accepted.accepted_height > accepted.scanned_height
             || accepted.scanned_height != current_height
             || accepted.confirmations != accepted.scanned_height - accepted.accepted_height + 1
         {
             return Err(DexSigningError::StaleChain.into());
+        }
+        if accepted.record[INTENT_NETWORK_TAG_OFFSET] != dex_intent_tag(self.chain_type)? {
+            return Err(DexSigningError::InvalidTerms.into());
         }
         let expiry = u32::from_be_bytes(
             accepted.record[47..51]
@@ -874,11 +930,7 @@ impl LightWallet {
         accepted: &DexIntentAcceptance,
         reviewed_anchor: u64,
     ) -> Result<SignedIntentOffer, WalletError> {
-        if self.chain_type != crate::config::ChainType::CatecashDevnet {
-            return Err(WalletError::TransparentBuild(
-                "DEX offer requires Catecash Devnet".into(),
-            ));
-        }
+        dex_intent_tag(self.chain_type)?;
         let source = p2pkh_address(self.chain_type.network_type(), encoded_source)?;
         let TransparentAddress::PublicKeyHash(source_hash) = source else {
             unreachable!()
@@ -972,11 +1024,7 @@ impl LightWallet {
         offer: &SignedIntentOffer,
         fee_override: Option<u64>,
     ) -> Result<DexCompletedFill, WalletError> {
-        if self.chain_type != crate::config::ChainType::CatecashDevnet {
-            return Err(WalletError::TransparentBuild(
-                "DEX fill requires Catecash Devnet".into(),
-            ));
-        }
+        dex_intent_tag(self.chain_type)?;
         catecash_standing_sale_writer::verify_intent_offer(offer)
             .map_err(DexSigningError::InvalidSignature)?;
         let seller_public = secp256k1::PublicKey::from_slice(&offer.seller[0].pubkey)
@@ -1453,6 +1501,73 @@ mod tests {
     const PREVIEW_ANCHOR_ZAT: u64 = 2_000;
     const PREVIEW_FEE_ZAT: u64 = 5_000;
     const PREVIEW_FUNDING_ZAT: u64 = 100_000;
+
+    #[test]
+    fn dex_intent_network_tags_bind_relay_terms_to_the_wallet_chain() {
+        use crate::config::ChainType;
+
+        assert!(matches!(
+            dex_intent_tag(ChainType::CatecashDevnet),
+            Ok(DEVNET_INTENT_TAG)
+        ));
+        assert!(matches!(
+            dex_intent_tag(ChainType::CatecashTestnet),
+            Ok(TESTNET_INTENT_TAG)
+        ));
+        assert!(dex_intent_tag(ChainType::CatecashMainnet).is_err());
+        let txid = "ab".repeat(32);
+        let seller = "cd".repeat(20);
+        let hash = "ef".repeat(32);
+        let testnet = DexIntentAcceptance::from_relay_for_network(
+            "testnet",
+            &txid,
+            &seller,
+            "CAT",
+            "1",
+            "2",
+            "3000",
+            PREVIEW_EXPIRY_HEIGHT,
+            51,
+            60,
+            &hash,
+            10,
+        )
+        .expect("the fixed Testnet relay fields form a valid intent");
+        assert_eq!(&testnet.record[..7], b"CATS\x02\x01\x02");
+        let devnet = DexIntentAcceptance::from_relay_for_network(
+            "devnet",
+            &txid,
+            &seller,
+            "CAT",
+            "1",
+            "2",
+            "3000",
+            PREVIEW_EXPIRY_HEIGHT,
+            51,
+            60,
+            &hash,
+            10,
+        )
+        .expect("the fixed Devnet relay fields form a valid intent");
+        assert_eq!(&devnet.record[..7], b"CATS\x02\x01\x01");
+        assert!(
+            DexIntentAcceptance::from_relay_for_network(
+                "mainnet",
+                &txid,
+                &seller,
+                "CAT",
+                "1",
+                "2",
+                "3000",
+                PREVIEW_EXPIRY_HEIGHT,
+                51,
+                60,
+                &hash,
+                10,
+            )
+            .is_err()
+        );
+    }
 
     struct PreviewFixture {
         raw: Vec<u8>,
@@ -1935,6 +2050,22 @@ mod tests {
             )
             .expect("the terms encode"),
         };
+        let wrong_network = DexIntentAcceptance {
+            record: catecash_standing_sale_writer::encode_intent_record_for_network(
+                TESTNET_INTENT_TAG,
+                "CAT",
+                "1",
+                "2",
+                "3000",
+                100,
+            )
+            .expect("the Testnet fixture terms encode"),
+            ..accepted.clone()
+        };
+        assert!(matches!(
+            wallet.sign_dex_offer(&encoded_address, &wrong_network, 2_000),
+            Err(WalletError::Dex(DexSigningError::InvalidTerms))
+        ));
         let offer = wallet
             .sign_dex_offer(&encoded_address, &accepted, 2_000)
             .expect("a confirmed accepted intent can be signed");
