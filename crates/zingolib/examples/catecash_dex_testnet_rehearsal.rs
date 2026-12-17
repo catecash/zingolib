@@ -1,3 +1,4 @@
+use std::net::SocketAddrV4;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,6 +51,28 @@ fn relay() -> String {
     std::env::var("DEX_TESTNET_RELAY").unwrap_or_else(|_| RELAY.to_owned())
 }
 
+fn request_url_for(path: &str, dex: Option<&str>, relay: &str) -> Result<String, String> {
+    if let Some(dex_path) = path.strip_prefix("/dex/") {
+        if let Some(base) = dex {
+            let address = base
+                .strip_prefix("http://")
+                .and_then(|host| host.parse::<SocketAddrV4>().ok())
+                .filter(|socket| socket.ip().is_loopback())
+                .ok_or("DEX_TESTNET_DEX must be an IPv4 loopback HTTP address with port")?;
+            return Ok(format!("http://{address}/{dex_path}"));
+        }
+    }
+    Ok(format!("{}{path}", relay.trim_end_matches('/')))
+}
+
+fn request_url(path: &str) -> Result<String, String> {
+    request_url_for(
+        path,
+        std::env::var("DEX_TESTNET_DEX").ok().as_deref(),
+        &relay(),
+    )
+}
+
 fn status() -> Result<Value, String> {
     let value = request("/status", None)?;
     let activation = value["intentActivationHeight"].as_u64();
@@ -97,6 +120,8 @@ fn request(path: &str, body: Option<&Value>) -> Result<Value, String> {
         "-sS",
         "--max-time",
         &HTTP_TIMEOUT_SECONDS.to_string(),
+        "--noproxy",
+        "127.0.0.1",
         "--write-out",
         "\n%{http_code}",
     ]);
@@ -105,7 +130,7 @@ fn request(path: &str, body: Option<&Value>) -> Result<Value, String> {
         command.args(["--data-binary", &body.to_string()]);
     }
     let output = command
-        .arg(format!("{}{path}", relay().trim_end_matches('/')))
+        .arg(request_url(path)?)
         .output()
         .map_err(|error| format!("HTTP request failed: {error}"))?;
     if !output.status.success() {
@@ -213,7 +238,7 @@ async fn fund_independent_buyer(
                     BUYER_FUNDING_FEE_ZAT,
                 )
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| format!("{error:?}"))?;
             seller.flush().await.map_err(|error| error.to_string())?;
             println!("Funded independent Testnet buyer: {funding_txid}");
         }
@@ -276,6 +301,9 @@ async fn run() -> Result<(), String> {
         return Err("DEX_TESTNET_BROADCAST=1 is required".into());
     }
     status()?;
+    if !request("/dex/offers", None)?.is_array() {
+        return Err("Testnet DEX offer route is unavailable".into());
+    }
     let wallet = wallet_path("catecash-testnet-wallet.dat");
     if !wallet.is_file() {
         return Err("dedicated Testnet seller wallet is missing".into());
@@ -431,4 +459,24 @@ async fn run() -> Result<(), String> {
 #[tokio::main]
 async fn main() -> Result<(), String> {
     run().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_url_for;
+
+    #[test]
+    fn private_dex_tunnel_strips_only_the_dex_prefix() {
+        let relay = "https://relay-testnet.catecash.com";
+        let tunnel = Some("http://127.0.0.1:38090");
+        assert_eq!(
+            request_url_for("/dex/offers", tunnel, relay).expect("loopback tunnel is valid"),
+            "http://127.0.0.1:38090/offers"
+        );
+        assert_eq!(
+            request_url_for("/intent/ab", tunnel, relay).expect("public token route is valid"),
+            "https://relay-testnet.catecash.com/intent/ab"
+        );
+        assert!(request_url_for("/dex/offers", Some("http://0.0.0.0:38090"), relay).is_err());
+    }
 }

@@ -1139,7 +1139,7 @@ dependencies = [
 [[package]]
 name = "catecash-standing-sale-writer"
 version = "0.1.0"
-source = "git+https://github.com/catecash/catecash-dex.git?rev=d86d7ddc3c5fac658cd8e40be5f1a5c616ba2336#d86d7ddc3c5fac658cd8e40be5f1a5c616ba2336"
+source = "git+https://github.com/catecash/catecash-dex.git?rev=775c87cbe704a276b38bd3701068b6807bbd593a#775c87cbe704a276b38bd3701068b6807bbd593a"
 dependencies = [
  "hex",
  "secp256k1 0.33.1",

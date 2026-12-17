@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change, and transaction bytes after checking the signed record and seller outputs.
   Its tagged result distinguishes a signed preview from invalid terms, stale
   wallet data, and insufficient confirmed funds.
-- `cate20_dex_intent_txid` derives the transaction ID before seller broadcast for recovery.
+- `cate20_dex_intent_txid` derives the transaction ID before seller broadcast
+  for recovery and checks that the intent record tag matches its consensus branch.
 - `cate20_dex_validate_intent` returns a typed confirmation status for a
   reviewed preview using current wallet data and the relay tip.
 - `cate20_dex_build_intent` returns a wallet-signed Devnet or Testnet intent transaction for DEX submission.

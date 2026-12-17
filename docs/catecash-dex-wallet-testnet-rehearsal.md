@@ -11,6 +11,11 @@ and active intent height before opening wallets or broadcasting. Default
 endpoints are `https://relay-testnet.catecash.com` and
 `https://wallet-testnet.catecash.com:443`; `DEX_TESTNET_RELAY` and
 `DEX_TESTNET_INDEXER` override them. Use only matching Testnet endpoints.
+While the public `/dex/*` route is closed, set `DEX_TESTNET_DEX` to the local
+HTTP endpoint of a private SSH tunnel to the Testnet DEX loopback port, such
+as `http://127.0.0.1:19090`. The runner sends `/dex/*` requests through that
+tunnel and strips the `/dex` prefix for the DEX service. Token `/status`,
+`/balance/*`, and `/intent/*` requests continue through the public relay.
 
 From `source/zingolib`, after the Testnet intent backend is active:
 

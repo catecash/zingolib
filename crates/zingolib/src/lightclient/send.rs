@@ -96,15 +96,15 @@ fn verify_dex_prevout(
         return Err(DexSigningError::StaleChain.into());
     }
     let mut cursor = std::io::Cursor::new(transaction.data.as_slice());
-    let parsed = zcash_primitives::transaction::Transaction::read(
-        &mut cursor,
-        zcash_protocol::consensus::BranchId::for_height(
-            &chain,
-            zcash_protocol::consensus::BlockHeight::from_u32(height),
-        ),
-    )
-    .map_err(WalletError::TransactionRead)?;
-    if cursor.position() as usize != transaction.data.len() || parsed.txid().as_ref() != &coin.txid
+    let expected_branch = zcash_protocol::consensus::BranchId::for_height(
+        &chain,
+        zcash_protocol::consensus::BlockHeight::from_u32(height),
+    );
+    let parsed = zcash_primitives::transaction::Transaction::read(&mut cursor, expected_branch)
+        .map_err(WalletError::TransactionRead)?;
+    if cursor.position() as usize != transaction.data.len()
+        || parsed.consensus_branch_id() != expected_branch
+        || parsed.txid().as_ref() != &coin.txid
     {
         return Err(DexSigningError::StaleChain.into());
     }
@@ -270,6 +270,15 @@ mod dex_prevout_tests {
                 Some((&record, TIP))
             )
             .is_ok()
+        );
+        assert!(
+            verify_dex_prevout(
+                ChainType::CatecashTestnet,
+                &anchor,
+                &raw,
+                Some((&record, TIP))
+            )
+            .is_err()
         );
         let mut changed = anchor.clone();
         changed.value_zat += 1;
