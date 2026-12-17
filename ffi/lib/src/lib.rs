@@ -11,7 +11,7 @@ use android_logger::{Config, FilterBuilder};
 #[cfg(target_os = "android")]
 use log::Level;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::any::Any;
 use std::backtrace::Backtrace;
 use std::cell::RefCell;
@@ -4845,6 +4845,70 @@ mod cate20_dex_contract_tests {
         expired["status"] = serde_json::json!("expired");
         assert!(accepted_dex_buyer_offer(&expired.to_string(), &offer).is_err());
     }
+}
+
+fn swap_key_hex(address: &str) -> Result<String, ZingolibError> {
+    with_wallet(|wallet| wallet.catecash_swap_key(address))?
+        .map(hex::encode)
+        .map_err(|e| ZingolibError::Wallet(e.to_string()))
+}
+
+fn swap_request<T: DeserializeOwned>(
+    address: &str,
+    request: &str,
+    key_name: &str,
+) -> Result<T, ZingolibError> {
+    let mut fields: serde_json::Value = serde_json::from_str(request).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid swap request",
+    ))?;
+    let object = fields
+        .as_object_mut()
+        .ok_or_else(|| ZingolibError::InvalidInput("swap request must be an object".into()))?;
+    object.insert(
+        key_name.into(),
+        serde_json::Value::String(swap_key_hex(address)?),
+    );
+    serde_json::from_value(fields).map_err(in_context(
+        ZingolibError::InvalidInput,
+        "invalid swap terms",
+    ))
+}
+
+fn swap_json<T: Serialize>(result: Result<T, String>) -> Result<String, ZingolibError> {
+    let swap = result.map_err(ZingolibError::InvalidInput)?;
+    serde_json::to_string(&swap)
+        .map_err(in_context(ZingolibError::Read, "swap serialization failed"))
+}
+
+#[uniffi::export]
+pub fn catecash_swap_public_key(address: String) -> Result<String, ZingolibError> {
+    catecash_browser_engine::swap::public_key(&swap_key_hex(&address)?)
+        .map_err(ZingolibError::InvalidInput)
+}
+
+#[uniffi::export]
+pub fn catecash_swap_prepare(address: String, request: String) -> Result<String, ZingolibError> {
+    let parsed = swap_request(&address, &request, "secret_hex")?;
+    swap_json(catecash_browser_engine::swap::prepare(parsed))
+}
+
+#[uniffi::export]
+pub fn catecash_swap_claim(address: String, request: String) -> Result<String, ZingolibError> {
+    let parsed = swap_request(&address, &request, "maker_secret_hex")?;
+    swap_json(catecash_browser_engine::swap::claim(parsed))
+}
+
+#[uniffi::export]
+pub fn catecash_swap_lock(request: String) -> Result<String, ZingolibError> {
+    let parsed = serde_json::from_str(&request)
+        .map_err(in_context(ZingolibError::InvalidInput, "invalid swap lock"))?;
+    swap_json(catecash_browser_engine::swap::lock_details(parsed))
+}
+
+#[uniffi::export]
+pub fn catecash_swap_secret() -> String {
+    hex::encode(rand::random::<[u8; 32]>())
 }
 
 /// Plans an immediate drain of the account's Orchard pool into Ironwood. Pure

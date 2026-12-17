@@ -95,6 +95,11 @@ cate20_dex_preview_intent(source: String, ticker: String, amount: String, nonce:
 cate20_dex_sign_offer(source: String, ready_intent_json: String) -> Result<String, ZingolibError>
 cate20_dex_complete_fill(source: String, ready_intent_json: String, signed_offer_json: String) -> Result<String, ZingolibError>
 cate20_dex_complete_fill_with_fee(source: String, ready_intent_json: String, signed_offer_json: String, fee_catemoto: u64) -> Result<String, ZingolibError>
+catecash_swap_public_key(address: String) -> Result<String, ZingolibError>
+catecash_swap_prepare(address: String, request: String) -> Result<String, ZingolibError>
+catecash_swap_claim(address: String, request: String) -> Result<String, ZingolibError>
+catecash_swap_lock(request: String) -> Result<String, ZingolibError>
+catecash_swap_secret() -> String
 plan_orchard_drain() -> Result<String, ZingolibError>
 drain_orchard_to_ironwood() -> Result<String, ZingolibError>
 drain_status() -> Result<String, ZingolibError>
