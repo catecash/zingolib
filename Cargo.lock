@@ -1094,6 +1094,7 @@ dependencies = [
 [[package]]
 name = "catecash-browser-engine"
 version = "0.1.0"
+source = "git+https://github.com/catecash/catecash-chrome-wallet.git?rev=36eb4032a4b844487113a5a845aec0c912c4b36a#36eb4032a4b844487113a5a845aec0c912c4b36a"
 dependencies = [
  "bs58",
  "hex",
