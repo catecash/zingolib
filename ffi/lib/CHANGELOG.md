@@ -8,17 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `cate20_dex_preview_intent` builds a signed Devnet seller intent and returns
+- `cate20_dex_preview_intent` builds a signed Catecash Devnet or Testnet seller intent and returns
   its reviewed sale terms, exact decimal catemoto amounts, selected funding input,
   change, and transaction bytes after checking the signed record and seller outputs.
   Its tagged result distinguishes a signed preview from invalid terms, stale
   wallet data, and insufficient confirmed funds.
-- `cate20_dex_intent_txid` derives the transaction ID before seller broadcast for recovery.
+- `cate20_dex_intent_txid` derives the transaction ID before seller broadcast
+  for recovery and checks that the intent record tag matches its consensus branch.
 - `cate20_dex_validate_intent` returns a typed confirmation status for a
   reviewed preview using current wallet data and the relay tip.
-- `cate20_dex_build_intent` returns a wallet-signed Devnet intent transaction for DEX submission.
+- `cate20_dex_build_intent` returns a wallet-signed Devnet or Testnet intent transaction for DEX submission.
 - `cate20_dex_sign_offer` requires the saved decimal `reviewedAnchorCatemoto`
-  alongside the accepted Devnet intent and signs the verified seller inputs with wallet-owned keys.
+  alongside the accepted chain-matched intent and signs the verified seller inputs with wallet-owned keys.
 - `cate20_dex_complete_fill` checks the accepted intent and signed offer against
   the indexer and signs with wallet-owned buyer funds. The result includes
   `txid`, `feeCatemoto`, `requiredCatemoto` and `changeCatemoto` for review.
