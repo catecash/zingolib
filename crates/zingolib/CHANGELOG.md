@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Catecash Devnet and Testnet wallet methods fund independent buyers, build CATS v2 intents
+- Catecash Devnet, Testnet, and Mainnet wallet methods fund independent buyers, build CATS v2 intents
   as signed raw transactions for DEX submission or wallet-recorded sends,
   partially sign accepted offers, and produce buyer fill submissions with
   wallet-owned transparent keys. Before returning a preview, the wallet
@@ -29,8 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chain data, expired intents, spent inputs, invalid signatures, and
   insufficient confirmed funds have typed variants.
   Testnet intents use network tag `02` and the Catecash Testnet consensus
-  branch. Signing checks that accepted records and transaction branch IDs
-  match the wallet chain.
+  branch. Mainnet intents use tag `03` and the Catecash Mainnet branch.
+  Signing checks that accepted records and transaction branch IDs match the
+  wallet chain.
 - A Testnet DEX rehearsal example uses the dedicated project seller wallet and
   an independent buyer wallet to check intent confirmation, indexed seller
   and ticker terms, listing, buyer funding, fill, and indexed completion.
