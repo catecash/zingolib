@@ -20,10 +20,10 @@
     exception is confined to one field below the seam, and the wallet names
     only the concrete `HostedProvider`. Do not relitigate it, and do not read
     it as licence for a second exception. Ruled 2026-08-18.
-- **The nightly CI run A/B benchmarks dev against the day before** with the
+- **The nightly CI run A/B benchmarks main against the day before** with the
   online sync benchmark (`makers sync-ab`), which drives a real `run-cli
   --online` session so the mixnet boot load is present. The `sync-ab` job of
-  `ci-nightly.yaml` compares the dev head with the newest first-parent commit
+  `ci-nightly.yaml` compares the main head with the newest first-parent commit
   older than 24 hours, uploads the report as an artifact, and skips a day
   that added no commit. A commit carries no benchmark numbers of its own. A
   regression in the nightly report is bisected over that day's commits with
@@ -62,17 +62,18 @@
   down. No config file holds the settings, so run cargo-dupes through the
   binary: `cargo run --manifest-path tools/workbench/Cargo.toml --bin
   dupes-gate -- <cargo-dupes arguments>`.
-- **A pull request merges into `dev` only when `dev` could be released the
-  moment it lands.** Releases are cut from `dev` with no `stable` branch
-  (zingo-adrs zingolib/0064), so a candidate can be taken on any day. Work
-  that would leave `dev` mid-way through a larger feature or refactor, with
+- **A pull request merges into `main` only when `main` could be released the
+  moment it lands.** The Catecash fork cuts releases from `main`, so a
+  candidate can be taken on any day. Work that would leave `main` mid-way
+  through a larger feature or refactor, with
   a dead code path, a half-migrated type, a disabled test or an unfinished
   flag, targets an integration branch `integration/<name>` and reaches
-  `dev` when the arc is whole. Every change writes its changelog lines in
+  `main` when the arc is whole. Every change writes its changelog lines in
   the same pull request, a dependency moves only to a version on crates.io
   or a git pin the team accepts shipping, and the `[X.Y.Z]` section of a
   cut changelog is never edited after the cut. The procedure is
-  `docs/sop/SOP001-release.md`. Ruled 2026-11-02 in zingo-adrs zingolib/0064.
+  `docs/sop/SOP001-release.md`. The Catecash main-only override was recorded
+  on 2026-12-17.
 
 ## Writing & Code Style
 

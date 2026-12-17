@@ -28,13 +28,13 @@ jobs:
       skip-binding-layer-build: true
       cargo-hack-subcommand: build
 
-  # The online sync rate of the dev head against the newest first-parent
+  # The online sync rate of the main head against the newest first-parent
   # commit older than a day, in a real run-cli --online session (AGENTS.md,
   # the benchmark rule). Two release builds, two warm-ups and six measured
   # sessions take about two hours, so this runs on the schedule and on a
   # dispatch, never on a call from a pull request.
   sync-ab:
-    name: Sync A/B (dev against the day before)
+    name: Sync A/B (main against the day before)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}

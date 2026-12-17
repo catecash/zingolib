@@ -139,7 +139,7 @@ jobs:
         run: rm -rf -- .cargo/registry/src .cargo/git/checkouts
 
       - name: Save the cargo registry, git database and target directories
-        if: github.ref == 'refs/heads/dev'
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -235,7 +235,7 @@ jobs:
         run: rm -rf -- .cargo/registry/src .cargo/git/checkouts
 
       - name: Save the cargo registry, git database and host target directories
-        if: github.ref == 'refs/heads/dev'
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
           path: |

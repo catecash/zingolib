@@ -3,12 +3,12 @@
 # Bundles. The package has no dependency, so the tests run on Node's own
 # runner with no install.
 #
-# The publish job runs on a push to dev and publishes the package when npm
+# The publish job runs on a push to main and publishes the package when npm
 # lacks the version it names, so the published content is always a merged
 # commit and the provenance names that commit. A change to the package must
 # therefore raise the version, and the check job fails a pull request that
 # does not. A failed publish leaves npm without the version, and the next
-# push to dev publishes it.
+# push to main publishes it.
 #
 # The check has its own workflow with no `paths` filter, for the reason
 # no-duplicated-code.yaml states: a required check must report on every pull
@@ -19,7 +19,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [dev, "release/**"]
+    branches: [main, "release/**"]
 
 permissions:
   contents: read
@@ -59,11 +59,11 @@ jobs:
 
       # A pull request that changes the package must name a version npm
       # does not hold, or the publish job would publish nothing. Only a
-      # pull request into dev feeds that job, so only there is the check
+      # pull request into main feeds that job, so only there is the check
       # meaningful: a fix into a release line reaches npm through the
-      # line's merge into dev, where the check runs against dev.
+      # line's merge into main, where the check runs against main.
       - name: Check that a changed package raises its version
-        if: ${{ github.event_name == 'pull_request' && github.base_ref == 'dev' }}
+        if: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' }}
         env:
           BASE: origin/${{ github.base_ref }}
         run: |
@@ -86,7 +86,7 @@ jobs:
   publish:
     name: Publish the Bundle Pin package
     needs: bundle-pin
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

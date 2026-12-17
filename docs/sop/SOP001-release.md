@@ -1,5 +1,9 @@
 # SOP001: Releasing from dev
 
+Catecash fork note (2026-12-17): `main` is the fork's sole long-lived branch.
+For Catecash releases, read the operational `dev` branch references below as
+`main`. The historical description of the upstream decision remains intact.
+
 Status: accepted, 2026-11-02. The decision this procedure carries out is
 zingo-adrs record
 [zingolib/0064](https://github.com/zingolabs/zingo-adrs/blob/dev/zingolib/0064-releases-are-cut-from-dev.md),
@@ -185,7 +189,7 @@ channel is published at the candidate commit:
   candidate's commit:
 
   ```sh
-  gh workflow run publish-bindings.yaml --ref dev --field commit=<rc commit>
+  gh workflow run publish-bindings.yaml --ref main --field commit=<rc commit>
   ```
 
   The run pushes both Prebuilt Bundles to `ghcr.io` tagged by the commit,

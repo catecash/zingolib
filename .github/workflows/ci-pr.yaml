@@ -32,12 +32,12 @@ on:
       - "deny.toml"
       - ".github/actions/**"
   push:
-    branches: [dev, "release/**"]
+    branches: [main, "release/**"]
 
 # One CI tree per pull request: a new commit on a PR'd branch cancels the
 # superseded commit's still-running jobs (including the container test
 # matrix called through test.yaml), returning those runners to the pool.
-# Pushes to dev and the release lines group by ref but never cancel a
+# Pushes to main and the release lines group by ref but never cancel a
 # running tree — GitHub instead collapses any queued runs behind it to the
 # newest.
 concurrency:

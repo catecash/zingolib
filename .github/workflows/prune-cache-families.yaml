@@ -32,7 +32,7 @@ on:
       - Binding Layer changelog
       - Publish the Binding Layer
     types: [completed]
-    branches: [dev]
+    branches: [main]
   schedule:
     - cron: "0 10 * * *"
 

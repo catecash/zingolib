@@ -1,6 +1,6 @@
-# `gh workflow run publish-bindings.yaml --ref dev` publishes the Binding
-# Layer for the head of dev, and `--field commit=<sha>` names another commit
-# of dev. The run builds the commit through the two build workflows and
+# `gh workflow run publish-bindings.yaml --ref main` publishes the Binding
+# Layer for the head of main, and `--field commit=<sha>` names another commit
+# of main. The run builds the commit through the two build workflows and
 # hands their bundles to the workbench tool binding-publish. The tool pushes
 # each Prebuilt Bundle to the registry, appends the complete entry to
 # bindings/published.toml, regenerates bindings/CHANGELOG.md, and pushes the
@@ -48,7 +48,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: The commit of dev to publish. Empty publishes the head of the dispatched ref.
+        description: The commit of main to publish. Empty publishes the head of the dispatched ref.
         required: false
         type: string
         default: ""
