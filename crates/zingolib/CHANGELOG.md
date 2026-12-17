@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   insufficient confirmed funds have typed variants.
   Testnet intents use network tag `02`. Signing checks that the accepted intent
   tag matches the wallet chain.
+- A Testnet DEX rehearsal example uses the dedicated project seller wallet and
+  an independent buyer wallet to check intent confirmation, indexed seller
+  and ticker terms, listing, buyer funding, fill, and indexed completion.
 - Devnet CATE-20 standard deployments use uppercase ASCII tickers, eight fixed decimals, and assign 42 billion displayed tokens to the creator.
 - `LightClient::server_connection` copies the current server URI and indexer
   for requests that must run without holding the client lock.
