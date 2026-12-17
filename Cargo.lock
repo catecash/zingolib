@@ -10747,6 +10747,7 @@ dependencies = [
 [[package]]
 name = "zcash_address"
 version = "0.14.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "bech32",
  "bs58",
@@ -10820,6 +10821,7 @@ dependencies = [
 [[package]]
 name = "zcash_keys"
 version = "0.17.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "bech32",
  "bip32 0.6.0",
@@ -10875,6 +10877,7 @@ dependencies = [
 [[package]]
 name = "zcash_primitives"
 version = "0.31.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -10926,6 +10929,7 @@ dependencies = [
 [[package]]
 name = "zcash_protocol"
 version = "0.11.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "corez",
  "document-features",
@@ -10963,6 +10967,7 @@ dependencies = [
 [[package]]
 name = "zcash_transparent"
 version = "0.11.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "bip32 0.6.0",
  "bs58",
