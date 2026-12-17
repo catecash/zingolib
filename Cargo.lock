@@ -1094,6 +1094,7 @@ dependencies = [
 [[package]]
 name = "catecash-browser-engine"
 version = "0.1.0"
+source = "git+https://github.com/catecash/catecash-chrome-wallet.git?rev=36eb4032a4b844487113a5a845aec0c912c4b36a#36eb4032a4b844487113a5a845aec0c912c4b36a"
 dependencies = [
  "bs58",
  "hex",
@@ -1139,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "catecash-standing-sale-writer"
 version = "0.1.0"
-source = "git+https://github.com/catecash/catecash-dex.git?rev=775c87cbe704a276b38bd3701068b6807bbd593a#775c87cbe704a276b38bd3701068b6807bbd593a"
+source = "git+https://github.com/catecash/catecash-dex.git?rev=e40270ebb286598c24d587dcf814d43bd7dbcdfe#e40270ebb286598c24d587dcf814d43bd7dbcdfe"
 dependencies = [
  "hex",
  "secp256k1 0.33.1",
@@ -10746,6 +10747,7 @@ dependencies = [
 [[package]]
 name = "zcash_address"
 version = "0.14.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "bech32",
  "bs58",
@@ -10819,6 +10821,7 @@ dependencies = [
 [[package]]
 name = "zcash_keys"
 version = "0.17.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "bech32",
  "bip32 0.6.0",
@@ -10874,6 +10877,7 @@ dependencies = [
 [[package]]
 name = "zcash_primitives"
 version = "0.31.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -10925,6 +10929,7 @@ dependencies = [
 [[package]]
 name = "zcash_protocol"
 version = "0.11.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "corez",
  "document-features",
@@ -10962,6 +10967,7 @@ dependencies = [
 [[package]]
 name = "zcash_transparent"
 version = "0.11.0"
+source = "git+https://github.com/catecash/zebra.git?rev=091395edf714a240088aa5b000cc00dfe29bd327#091395edf714a240088aa5b000cc00dfe29bd327"
 dependencies = [
  "bip32 0.6.0",
  "bs58",

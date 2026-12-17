@@ -202,8 +202,8 @@ opt-level = "z"
 # crate.
 [patch.crates-io]
 rustls-platform-verifier = { path = "crates/netutils/webpki-verifier-shim" }
-zcash_address = { path = "../catecash-zebra/vendor/zcash_address" }
-zcash_keys = { path = "../catecash-zebra/vendor/zcash_keys" }
-zcash_protocol = { path = "../catecash-zebra/vendor/zcash_protocol" }
-zcash_primitives = { path = "../catecash-zebra/vendor/zcash_primitives" }
-zcash_transparent = { path = "../catecash-zebra/vendor/zcash_transparent" }
+zcash_address = { git = "https://github.com/catecash/zebra.git", rev = "091395edf714a240088aa5b000cc00dfe29bd327" }
+zcash_keys = { git = "https://github.com/catecash/zebra.git", rev = "091395edf714a240088aa5b000cc00dfe29bd327" }
+zcash_protocol = { git = "https://github.com/catecash/zebra.git", rev = "091395edf714a240088aa5b000cc00dfe29bd327" }
+zcash_primitives = { git = "https://github.com/catecash/zebra.git", rev = "091395edf714a240088aa5b000cc00dfe29bd327" }
+zcash_transparent = { git = "https://github.com/catecash/zebra.git", rev = "091395edf714a240088aa5b000cc00dfe29bd327" }

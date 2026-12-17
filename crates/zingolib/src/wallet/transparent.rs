@@ -41,6 +41,7 @@ use crate::wallet::utils;
 
 const DEVNET_INTENT_TAG: u8 = 1;
 const TESTNET_INTENT_TAG: u8 = 2;
+const MAINNET_INTENT_TAG: u8 = 3;
 const INTENT_NETWORK_TAG_OFFSET: usize = 6;
 const INTENT_RECORD_LEN: usize = 51;
 const INTENT_RECORD_PREFIX: &[u8] = b"CATS\x02\x01";
@@ -49,6 +50,7 @@ fn dex_intent_tag(chain: crate::config::ChainType) -> Result<u8, DexSigningError
     match chain {
         crate::config::ChainType::CatecashDevnet => Ok(DEVNET_INTENT_TAG),
         crate::config::ChainType::CatecashTestnet => Ok(TESTNET_INTENT_TAG),
+        crate::config::ChainType::CatecashMainnet => Ok(MAINNET_INTENT_TAG),
         _ => Err(DexSigningError::InvalidTerms),
     }
 }
@@ -57,6 +59,7 @@ fn dex_intent_tag_for_name(network: &str) -> Result<u8, DexSigningError> {
     match network {
         "devnet" => Ok(DEVNET_INTENT_TAG),
         "testnet" => Ok(TESTNET_INTENT_TAG),
+        "mainnet" => Ok(MAINNET_INTENT_TAG),
         _ => Err(DexSigningError::InvalidTerms),
     }
 }
@@ -65,6 +68,7 @@ fn dex_intent_branch(tag: u8) -> Result<BranchId, DexSigningError> {
     match tag {
         DEVNET_INTENT_TAG => Ok(BranchId::Catecash),
         TESTNET_INTENT_TAG => Ok(BranchId::CatecashTestnet),
+        MAINNET_INTENT_TAG => Ok(BranchId::CatecashMainnet),
         _ => Err(DexSigningError::InvalidTerms),
     }
 }
@@ -1573,45 +1577,29 @@ mod tests {
             dex_intent_tag(ChainType::CatecashTestnet),
             Ok(TESTNET_INTENT_TAG)
         ));
-        assert!(dex_intent_tag(ChainType::CatecashMainnet).is_err());
+        assert!(matches!(
+            dex_intent_tag(ChainType::CatecashMainnet),
+            Ok(MAINNET_INTENT_TAG)
+        ));
+        assert!(matches!(
+            dex_intent_tag_for_name("mainnet"),
+            Ok(MAINNET_INTENT_TAG)
+        ));
+        assert!(matches!(
+            dex_intent_branch(MAINNET_INTENT_TAG),
+            Ok(BranchId::CatecashMainnet)
+        ));
+        assert!(dex_intent_tag_for_name("zcash-mainnet").is_err());
         let txid = "ab".repeat(32);
         let seller = "cd".repeat(20);
         let hash = "ef".repeat(32);
-        let testnet = DexIntentAcceptance::from_relay_for_network(
-            "testnet",
-            &txid,
-            &seller,
-            "CAT",
-            "1",
-            "2",
-            "3000",
-            PREVIEW_EXPIRY_HEIGHT,
-            51,
-            60,
-            &hash,
-            10,
-        )
-        .expect("the fixed Testnet relay fields form a valid intent");
-        assert_eq!(&testnet.record[..7], b"CATS\x02\x01\x02");
-        let devnet = DexIntentAcceptance::from_relay_for_network(
-            "devnet",
-            &txid,
-            &seller,
-            "CAT",
-            "1",
-            "2",
-            "3000",
-            PREVIEW_EXPIRY_HEIGHT,
-            51,
-            60,
-            &hash,
-            10,
-        )
-        .expect("the fixed Devnet relay fields form a valid intent");
-        assert_eq!(&devnet.record[..7], b"CATS\x02\x01\x01");
-        assert!(
-            DexIntentAcceptance::from_relay_for_network(
-                "mainnet",
+        for (network, tag) in [
+            ("devnet", DEVNET_INTENT_TAG),
+            ("testnet", TESTNET_INTENT_TAG),
+            ("mainnet", MAINNET_INTENT_TAG),
+        ] {
+            let accepted = DexIntentAcceptance::from_relay_for_network(
+                network,
                 &txid,
                 &seller,
                 "CAT",
@@ -1624,8 +1612,13 @@ mod tests {
                 &hash,
                 10,
             )
-            .is_err()
-        );
+            .expect("the fixed Catecash relay fields form a valid intent");
+            assert_eq!(
+                &accepted.record[..INTENT_RECORD_PREFIX.len()],
+                INTENT_RECORD_PREFIX
+            );
+            assert_eq!(accepted.record[INTENT_NETWORK_TAG_OFFSET], tag);
+        }
     }
 
     struct PreviewFixture {
@@ -1759,47 +1752,52 @@ mod tests {
     }
 
     #[test]
-    fn testnet_intent_review_requires_the_testnet_branch() {
+    fn intent_review_requires_the_matching_catecash_branch() {
         let fixture = PreviewFixture::new(PREVIEW_FUNDING_ZAT);
-        let record = catecash_standing_sale_writer::encode_intent_record_for_network(
-            TESTNET_INTENT_TAG,
-            "CAT",
-            "1",
-            "2",
-            "3000",
-            PREVIEW_EXPIRY_HEIGHT,
-        )
-        .expect("the fixed Testnet intent terms are valid");
-        let raw = catecash_standing_sale_writer::build_intent_for_network(
-            TESTNET_INTENT_TAG,
-            fixture.funding.clone(),
-            &PreviewFixture::secret(),
-            record.clone(),
-            PREVIEW_TIP_HEIGHT,
-            fixture.anchor,
-            PREVIEW_FEE_ZAT,
-        )
-        .expect("the fixed Testnet fixture funds the anchor and fee");
-        let transaction = Transaction::read(raw.as_slice(), BranchId::Catecash)
-            .expect("the fixed Testnet transaction parses");
-        assert_eq!(transaction.consensus_branch_id(), BranchId::CatecashTestnet);
-        assert_eq!(
-            dex_intent_txid(&raw).expect("the branch and record match"),
-            transaction.txid()
-        );
-        assert!(
-            verify_signed_dex_intent(
-                &raw,
-                &record,
-                &fixture.seller,
-                fixture.anchor,
-                &fixture.funding,
-                PREVIEW_FEE_ZAT,
-                fixture.change,
+        for (tag, branch) in [
+            (TESTNET_INTENT_TAG, BranchId::CatecashTestnet),
+            (MAINNET_INTENT_TAG, BranchId::CatecashMainnet),
+        ] {
+            let record = catecash_standing_sale_writer::encode_intent_record_for_network(
+                tag,
+                "CAT",
+                "1",
+                "2",
+                "3000",
+                PREVIEW_EXPIRY_HEIGHT,
             )
-            .is_ok()
-        );
-        assert!(fixture.verify(&raw).is_err());
+            .expect("the fixed Catecash intent terms are valid");
+            let raw = catecash_standing_sale_writer::build_intent_for_network(
+                tag,
+                fixture.funding.clone(),
+                &PreviewFixture::secret(),
+                record.clone(),
+                PREVIEW_TIP_HEIGHT,
+                fixture.anchor,
+                PREVIEW_FEE_ZAT,
+            )
+            .expect("the fixed Catecash fixture funds the anchor and fee");
+            let transaction = Transaction::read(raw.as_slice(), BranchId::Catecash)
+                .expect("the fixed Catecash transaction parses");
+            assert_eq!(transaction.consensus_branch_id(), branch);
+            assert_eq!(
+                dex_intent_txid(&raw).expect("the branch and record match"),
+                transaction.txid()
+            );
+            assert!(
+                verify_signed_dex_intent(
+                    &raw,
+                    &record,
+                    &fixture.seller,
+                    fixture.anchor,
+                    &fixture.funding,
+                    PREVIEW_FEE_ZAT,
+                    fixture.change,
+                )
+                .is_ok()
+            );
+            assert!(fixture.verify(&raw).is_err());
+        }
     }
 
     #[test]
@@ -2159,22 +2157,19 @@ mod tests {
             )
             .expect("the terms encode"),
         };
-        let wrong_network = DexIntentAcceptance {
-            record: catecash_standing_sale_writer::encode_intent_record_for_network(
-                TESTNET_INTENT_TAG,
-                "CAT",
-                "1",
-                "2",
-                "3000",
-                100,
-            )
-            .expect("the Testnet fixture terms encode"),
-            ..accepted.clone()
-        };
-        assert!(matches!(
-            wallet.sign_dex_offer(&encoded_address, &wrong_network, 2_000),
-            Err(WalletError::Dex(DexSigningError::InvalidTerms))
-        ));
+        for tag in [TESTNET_INTENT_TAG, MAINNET_INTENT_TAG] {
+            let wrong_network = DexIntentAcceptance {
+                record: catecash_standing_sale_writer::encode_intent_record_for_network(
+                    tag, "CAT", "1", "2", "3000", 100,
+                )
+                .expect("the fixed Catecash fixture terms encode"),
+                ..accepted.clone()
+            };
+            assert!(matches!(
+                wallet.sign_dex_offer(&encoded_address, &wrong_network, 2_000),
+                Err(WalletError::Dex(DexSigningError::InvalidTerms))
+            ));
+        }
         let offer = wallet
             .sign_dex_offer(&encoded_address, &accepted, 2_000)
             .expect("a confirmed accepted intent can be signed");
