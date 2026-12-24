@@ -107,6 +107,7 @@ After the sync process is initialized, it will be in a state of verification, on
 pub(crate) mod client;
 pub use zl_common::config;
 pub(crate) use zl_common::engine;
+pub mod diagnostics;
 pub mod error;
 pub mod keys;
 pub(crate) mod scan;

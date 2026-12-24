@@ -259,6 +259,33 @@ where
         + SyncShardTrees
         + Send,
 {
+    sync_with_transaction_peer(
+        client, None, consensus_parameters, wallet, sync_mode, progress, config,
+    )
+    .await
+}
+
+/// Runs a sync with an optional second indexer for full transaction reads.
+pub async fn sync_with_transaction_peer<C, P, W>(
+    client: C,
+    transaction_peer: Option<C>,
+    consensus_parameters: &P,
+    wallet: Arc<RwLock<W>>,
+    sync_mode: Arc<AtomicU8>,
+    progress: watch::Sender<Option<SyncStatus>>,
+    config: SyncConfig,
+) -> Result<SyncResult, SyncError<W::Error>>
+where
+    C: Clone + Indexer + TransparentIndexer + Sync + Send + 'static,
+    P: consensus::Parameters + Sync + Send + 'static,
+    W: SyncWallet
+        + SyncBlocks
+        + SyncTransactions
+        + SyncNullifiers
+        + SyncOutPoints
+        + SyncShardTrees
+        + Send,
+{
     let mut sync_mode_enum = SyncMode::from_atomic_u8(&sync_mode)?;
     if sync_mode_enum == SyncMode::NotRunning {
         sync_mode_enum = SyncMode::Running;
@@ -267,19 +294,21 @@ where
         return Err(SyncModeError::SyncAlreadyRunning.into());
     }
 
+    let timer_startscan = crate::diagnostics::start(crate::diagnostics::Stage::StartScan);
     tracing::info!("Starting sync...");
 
     // transparent and ironwood data is required in compact blocks so the server must be checked before any tasks are
     // launched.
     let mut client_clone = client.clone();
-    client::check_lightwallet_protocol_version(&mut client_clone).await?;
+    let timer = crate::diagnostics::start(crate::diagnostics::Stage::Protocol);
+    let chain_name = client::check_lightwallet_protocol_version(&mut client_clone).await?;
 
+    drop(timer);
     // create channel for sending fetch requests and launch fetcher task
     let (fetch_request_sender, fetch_request_receiver) = mpsc::unbounded_channel();
-    let fetcher_handle =
-        tokio::spawn(
-            async move { client::fetch::fetch(fetch_request_receiver, client_clone).await },
-        );
+    let fetcher_handle = crate::diagnostics::spawn(async move {
+        client::fetch::fetch(fetch_request_receiver, client_clone, transaction_peer, chain_name).await
+    });
 
     // create channel for receiving mempool transactions and launch mempool monitor
     let (mempool_transaction_sender, mut mempool_transaction_receiver) = mpsc::channel(100);
@@ -317,12 +346,14 @@ where
     );
     scanner.launch(config.performance_level);
 
+    let timer_recovery = crate::diagnostics::start(crate::diagnostics::Stage::Recovery);
     let mut wallet_guard = wallet.write().await;
     wallet_guard
         .get_sync_state_mut()
         .map_err(SyncError::WalletError)?
         .reset_scan_ranges();
     rollback_unscanned_tree_states(&mut *wallet_guard)?;
+    drop(timer_recovery);
     drop(wallet_guard);
 
     let mut check_for_new_blocks = false;
@@ -334,6 +365,7 @@ where
     continuous_sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut interval = tokio::time::interval(Duration::from_millis(50));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    drop(timer_startscan);
     'continuous_sync: loop {
         continuous_sync_interval.reset();
         let mut reorg_occured = false;
@@ -341,6 +373,7 @@ where
         tracing::debug!("Sync stage: requesting the chain height.");
         // every server request made before scanning begins is abandoned when shutdown is requested, so a stop is
         // not held behind a slow server. the requests are made with the wallet lock released.
+        let timer_height = crate::diagnostics::start(crate::diagnostics::Stage::Height);
         let Some(chain_height) = unless_shutdown(
             &sync_mode,
             client::get_chain_height(fetch_request_sender.clone()),
@@ -349,6 +382,7 @@ where
         else {
             break 'continuous_sync;
         };
+        drop(timer_height);
         let chain_height = chain_height?;
         if chain_height == 0.into() {
             return Err(SyncError::ServerError(ServerError::GenesisBlockOnly));
@@ -373,6 +407,7 @@ where
         drop(wallet_guard);
         if let Some(tree_bounds_source) = tree_bounds_source {
             tracing::debug!("Sync stage: requesting the tree bounds.");
+            let timer_bounds = crate::diagnostics::start(crate::diagnostics::Stage::Bounds);
             let Some(tree_bounds) = unless_shutdown(
                 &sync_mode,
                 state::fetch_tree_bounds(
@@ -385,6 +420,7 @@ where
             else {
                 break 'continuous_sync;
             };
+            drop(timer_bounds);
             let tree_bounds = tree_bounds?;
             let mut wallet_guard = wallet.write().await;
             if first_verification_complete {
@@ -396,6 +432,7 @@ where
 
         // on the first verification we verify the previous wallet state.
         // afterwards, we only verify the newly mined blocks if they exist.
+        let timer_verify = crate::diagnostics::start(crate::diagnostics::Stage::Verify);
         let mut initial_reorg_detection_start_height_opt =
             if first_verification_complete && new_blocks_mined {
                 Some(last_known_chain_height + 1)
@@ -443,6 +480,7 @@ where
                     != chain_height_server_block.hash
                 {
                     tracing::info!("Re-org detected.");
+                    scanner.discovered.clear();
                     reorg_occured = true;
                     let mut wallet_guard = wallet.write().await;
                     let scan_range_to_verify = wallet_guard
@@ -491,6 +529,7 @@ where
             scanner.state.verified();
         }
 
+        drop(timer_verify);
         if !first_verification_complete {
             // only perform transparent address discovery on the first continuous sync loop.
             // transparent data in newly mined blocks during the sync session will be scanned in compact blocks.
@@ -501,8 +540,10 @@ where
             // scanned. these blocks are above the transparent scan floor of the previous sync session, which
             // address discovery searches from.
             tracing::debug!("Sync stage: discovering transparent addresses.");
+            let timer_discovery = crate::diagnostics::start(crate::diagnostics::Stage::Discovery);
             scanner.transparent_gap_addresses.extend(
                 transparent::address_discovery(
+                    &scanner.discovered,
                     consensus_parameters,
                     wallet.clone(),
                     fetch_request_sender.clone(),
@@ -516,6 +557,7 @@ where
 
             // transparent address discovery has located all relevant transactions up to the chain height. only the
             // compact block transparent data of blocks mined after this is scanned.
+            drop(timer_discovery);
             let mut wallet_guard = wallet.write().await;
             wallet_guard
                 .get_sync_state_mut()
@@ -535,6 +577,7 @@ where
             // fetched. for example, a pool rescan (see `truncate_to_pool_activation_height`) clears the pool's shard
             // tree and ends the sync session, relying on the next sync session to fetch the pool's subtree roots.
             tracing::debug!("Sync stage: requesting the subtree roots.");
+            let timer_roots = crate::diagnostics::start(crate::diagnostics::Stage::Roots);
             let fetch_start = subtree_root_fetch_start(&*wallet.read().await)?;
             let Some(subtree_roots) = unless_shutdown(
                 &sync_mode,
@@ -544,6 +587,7 @@ where
             else {
                 break 'continuous_sync;
             };
+            drop(timer_roots);
             let subtree_roots = subtree_roots?;
             add_fetched_subtree_roots(
                 consensus_parameters,
@@ -558,6 +602,7 @@ where
                 let initial_frontier_height =
                     initial_frontier_height(consensus_parameters, &*wallet.read().await)?;
                 if let Some(birthday) = initial_frontier_height {
+                    let timer_frontier = crate::diagnostics::start(crate::diagnostics::Stage::Frontier);
                     let Some(frontiers) = unless_shutdown(
                         &sync_mode,
                         client::get_frontiers(
@@ -570,6 +615,7 @@ where
                     else {
                         break 'continuous_sync;
                     };
+                    drop(timer_frontier);
                     let frontiers = frontiers?;
                     insert_initial_frontier(&mut *wallet.write().await, birthday, &frontiers)?;
                 }
@@ -577,6 +623,7 @@ where
 
             // now any new transparent scan targets and subtree roots have been added, set ranges to be prioritized
             // for scanning.
+            let _prioritize = crate::diagnostics::start(crate::diagnostics::Stage::Prioritize);
             state::prioritize_scan_ranges(
                 consensus_parameters,
                 chain_height,
@@ -599,7 +646,13 @@ where
             tokio::select! {
                 Some((load, scan_results)) = scan_results_receiver.recv() => {
                     for (load, scan_results) in scanner.admit_scan_results(load, scan_results) {
+                        let key = (load.task_id.number(), u32::from(load.scan_range.block_range().start));
+                        crate::diagnostics::phase(key, "Waiting for wallet");
+                        let timer = crate::diagnostics::start(crate::diagnostics::Stage::WalletLock);
                         let mut wallet_guard = wallet.write().await;
+                        drop(timer);
+                        crate::diagnostics::phase(key, "Applying");
+                        let _apply = crate::diagnostics::start(crate::diagnostics::Stage::Apply);
                         let ProcessedScanResults {
                             new_transparent_inuse_addresses,
                             new_transparent_gap_addresses,
@@ -638,6 +691,7 @@ where
                         if let Some(reorg_detection_start_height) = reorg_detection_start_height {
                             // the scanner only scans ranges with `Verify` priority while verifying, and a new continuous
                             // sync loop waits for it to finish.
+                            scanner.discovered.clear();
                             scanner.state.reverify();
                             initial_reorg_detection_start_height_opt = Some(
                                 initial_reorg_detection_start_height_opt
@@ -648,6 +702,8 @@ where
                         }
                         expire_transactions(&mut *wallet_guard)?;
                         publish_sync_status(&*wallet_guard, &progress).await?;
+                        crate::diagnostics::phase(key, "Published");
+                        crate::diagnostics::update(|d| d.applied += 1);
                         wallet_guard.set_save_flag().map_err(SyncError::WalletError)?;
                         drop(wallet_guard);
                     }
@@ -1028,6 +1084,7 @@ async fn publish_sync_status<W>(
 where
     W: SyncWallet + SyncBlocks,
 {
+    let _publish = crate::diagnostics::start(crate::diagnostics::Stage::Publish);
     match sync_status(wallet).await {
         Ok(status) => {
             progress

@@ -109,18 +109,17 @@ const MIN_LIGHTWALLET_PROTOCOL_VERSION: (u64, u64, u64) = (0, 5, 0);
 /// the transparent and Ironwood data in compact blocks required for sync.
 ///
 /// Servers that pre-date the protocol version field do not set it and are rejected.
-pub(crate) async fn check_lightwallet_protocol_version<C>(client: &mut C) -> Result<(), ServerError>
+pub(crate) async fn check_lightwallet_protocol_version<C>(client: &mut C) -> Result<String, ServerError>
 where
     C: Indexer,
 {
-    let version = fetch::get_lightd_info(client)
-        .await?
-        .lightwallet_protocol_version;
+    let info = fetch::get_lightd_info(client).await?;
+    let version = info.lightwallet_protocol_version;
 
     if parse_protocol_version(&version)
         .is_some_and(|version| version >= MIN_LIGHTWALLET_PROTOCOL_VERSION)
     {
-        Ok(())
+        Ok(info.chain_name)
     } else {
         Err(ServerError::UnsupportedProtocolVersion { version })
     }
@@ -366,11 +365,13 @@ pub(crate) async fn get_transaction_and_block_height(
             Err(status)
                 if status.message().contains(SNAPSHOT_RETRY_HINT) && retry_count < MAX_RETRIES =>
             {
+                crate::diagnostics::update(|d| d.snapshot_retries += 1);
                 retry_count += 1;
             }
             Err(status) => return Err(ServerError::RequestFailed(status)),
         }
     };
+    let _decode = crate::diagnostics::start(crate::diagnostics::Stage::Decode);
     let block_height =
         BlockHeight::from_u32(u32::try_from(raw_transaction.height).expect("should be valid u32"));
     let transaction = Transaction::read(
@@ -418,7 +419,7 @@ pub(crate) async fn get_transparent_address_transactions(
     consensus_parameters: &impl consensus::Parameters,
     transparent_address: String,
     block_range: Range<BlockHeight>,
-) -> Result<Vec<(BlockHeight, Transaction)>, ServerError> {
+) -> Result<Vec<(BlockHeight, Transaction, usize)>, ServerError> {
     let mut raw_transactions: Vec<RawTransaction> = Vec::new();
     let mut retry_count = 0;
 
@@ -472,9 +473,9 @@ pub(crate) async fn get_transparent_address_transactions(
             )
             .map_err(ServerError::InvalidTransaction)?;
 
-            Ok((block_height, transaction))
+            Ok((block_height, transaction, raw_transaction.data.len()))
         })
-        .collect::<Result<Vec<(BlockHeight, Transaction)>, ServerError>>()?;
+        .collect::<Result<Vec<_>, ServerError>>()?;
 
     Ok(transactions)
 }

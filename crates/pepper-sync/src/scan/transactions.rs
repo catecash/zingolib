@@ -85,6 +85,48 @@ impl<Proof> ShieldedOutputExt<SaplingDomain> for OutputDescription<Proof> {
     }
 }
 
+/// Full transparent transactions shared by the workers of a single sync.
+#[derive(Clone, Default)]
+pub(crate) struct DiscoveredTransactions(std::sync::Arc<std::sync::Mutex<DiscoveryBuffer>>);
+
+#[derive(Default)]
+struct DiscoveryBuffer {
+    transactions: HashMap<(BlockHeight, TxId), (Transaction, usize)>,
+    wire_bytes: usize,
+}
+
+impl DiscoveredTransactions {
+    /// Record every target and retain its decoded payload within the mobile memory budget.
+    pub(crate) fn remember(&self, targets: &mut BTreeSet<ScanTarget>, found: Vec<(BlockHeight, Transaction, usize)>) {
+        let mut buffer = self.0.lock().ok();
+        for (height, tx, size) in found {
+            let id = tx.txid();
+            targets.insert(ScanTarget::internal(height, id));
+            if let Some(cache) = buffer.as_mut()
+                && cache.transactions.len() < 32_768
+                && cache.wire_bytes.saturating_add(size) <= 32 * 1024 * 1024
+                && let std::collections::hash_map::Entry::Vacant(slot) = cache.transactions.entry((height, id))
+            {
+                slot.insert((tx, size));
+                cache.wire_bytes += size;
+            }
+        }
+    }
+
+    fn take(&self, height: BlockHeight, id: TxId) -> Option<Transaction> {
+        let mut cache = self.0.lock().ok()?;
+        let (tx, size) = cache.transactions.remove(&(height, id))?;
+        cache.wire_bytes -= size;
+        Some(tx)
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut cache) = self.0.lock() {
+            *cache = DiscoveryBuffer::default();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 /// The transactions scanned for a set of scan targets, and the external targets whose transaction the server did
 /// not serve.
@@ -95,6 +137,7 @@ pub(crate) struct ScannedTransactions {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan_transactions(
+    discovered: Option<&DiscoveredTransactions>,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
     consensus_parameters: &impl consensus::Parameters,
     ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
@@ -107,18 +150,57 @@ pub(crate) async fn scan_transactions(
     let mut transactions = HashMap::with_capacity(scan_targets.len());
     let mut dropped_targets = BTreeSet::new();
 
+    let targets = scan_targets
+        .iter()
+        .filter(|target| target.txid().is_some())
+        .count() as u64;
+    crate::diagnostics::update(|d| d.targets += targets);
+    crate::diagnostics::batch_update(|b| b.targets += targets);
+    let mut position = 0;
     for scan_target in scan_targets {
         let Some(txid) = scan_target.txid() else {
             continue;
         };
 
-        let (transaction, block_height) = match client::get_transaction_and_block_height(
-            fetch_request_sender.clone(),
-            consensus_parameters,
-            txid,
-        )
-        .await
-        {
+        let height = scan_target.block_height();
+        position += 1;
+        let log = |stage| crate::diagnostics::transaction(stage, u32::from(height), txid, position, targets);
+        let cached = discovered.and_then(|cache| cache.take(height, txid));
+        let reused = cached.is_some();
+        let response = if let Some(tx) = cached {
+            Ok((tx, height))
+        } else {
+            log("downloading");
+            let _request = crate::diagnostics::start(crate::diagnostics::Stage::Transaction);
+            client::get_transaction_and_block_height(
+                fetch_request_sender.clone(),
+                consensus_parameters,
+                txid,
+            ).await
+        };
+        log(match (&response, reused) {
+            (Err(_), _) => "downloadFailed",
+            (Ok(_), true) => "reused",
+            (Ok(_), false) => "downloaded",
+        });
+        crate::diagnostics::batch_update(|b| {
+            if response.is_ok() {
+                b.fetched += 1;
+                b.reused += u64::from(reused);
+                b.progress = Some(crate::diagnostics::now_ms());
+            } else {
+                b.errors += 1;
+            }
+        });
+        crate::diagnostics::update(|d| {
+            if response.is_ok() {
+                d.transactions += 1;
+                d.reused += u64::from(reused);
+            } else {
+                d.request_errors += 1;
+            }
+        });
+        let (transaction, block_height) = match response {
             Ok(fetched) => fetched,
             // the server answered that it does not serve the transaction. a consumer's target may name a txid
             // that never existed, or one a re-org removed, and is dropped rather than failing every scan of its
@@ -149,13 +231,16 @@ pub(crate) async fn scan_transactions(
             }
         };
 
+        log("processing");
         if transaction.txid() != txid {
+            log("invalid");
             return Err(ScanError::IncorrectTxid {
                 txid_requested: txid,
                 txid_returned: transaction.txid(),
             });
         }
 
+        let timer = crate::diagnostics::start(crate::diagnostics::Stage::LookupBlock);
         let wallet_block = if let Some(wallet_block) = wallet_blocks.get(&block_height) {
             wallet_block.clone()
         } else {
@@ -167,7 +252,9 @@ pub(crate) async fn scan_transactions(
             .await?
         };
 
+        drop(timer);
         let confirmation_status = ConfirmationStatus::Confirmed(block_height);
+        let _process = crate::diagnostics::start(crate::diagnostics::Stage::ProcessTransaction);
         let wallet_transaction = scan_transaction(
             consensus_parameters,
             ufvks,
@@ -179,8 +266,10 @@ pub(crate) async fn scan_transactions(
             outpoint_map,
             &transparent_inuse_addresses,
             wallet_block.time(),
-        )?;
+        ).inspect_err(|_| log("invalid"))?;
         transactions.insert(txid, wallet_transaction);
+        crate::diagnostics::batch_update(|b| b.checked += 1);
+        log("checked");
     }
 
     Ok(ScannedTransactions {
@@ -741,6 +830,7 @@ mod tests {
         status: tonic::Status,
     ) -> Result<ScannedTransactions, ScanError> {
         scan_transactions(
+            None,
             fetcher_answering(status),
             &MAIN_NETWORK,
             &HashMap::new(),

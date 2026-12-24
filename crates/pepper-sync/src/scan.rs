@@ -137,6 +137,7 @@ impl DecryptedNoteData {
 /// wallet and are appended to during scanning if trial decryption succeeds. If there are no known relevant transctions
 /// then `scan_targets` will start empty.
 pub(crate) async fn scan<P>(
+    discovered: &transactions::DiscoveredTransactions,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
     consensus_parameters: &P,
     ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
@@ -201,6 +202,7 @@ where
         });
     }
 
+    let timer = crate::diagnostics::start(crate::diagnostics::Stage::Prepare);
     let initial_scan_data = InitialScanData::new(
         fetch_request_sender.clone(),
         consensus_parameters,
@@ -212,6 +214,7 @@ where
     )
     .await?;
 
+    drop(timer);
     let checkpoint_heights = witness::checkpoint_heights(
         scan_range.block_range(),
         chain_height,
@@ -222,6 +225,7 @@ where
     let ufvks_clone = ufvks.clone();
     let initial_scan_data_clone = initial_scan_data.clone();
     let transparent_inuse_addresses_clone = transparent_inuse_addresses.clone();
+    let timer = crate::diagnostics::start(crate::diagnostics::Stage::CompactScan);
     let scan_data = tokio::task::spawn_blocking(move || {
         scan_compact_blocks(
             compact_blocks,
@@ -239,6 +243,7 @@ where
     .await
     .expect("task panicked")?;
 
+    drop(timer);
     let ScanData {
         nullifiers,
         mut outpoints,
@@ -253,10 +258,12 @@ where
     scan_targets.append(&mut decrypted_scan_targets);
     transparent_inuse_addresses.extend(new_transparent_inuse_addresses.clone());
 
+    let timer = crate::diagnostics::start(crate::diagnostics::Stage::Transactions);
     let ScannedTransactions {
         transactions: wallet_transactions,
         dropped_targets: dropped_scan_targets,
     } = scan_transactions(
+        Some(discovered),
         fetch_request_sender,
         consensus_parameters,
         ufvks,
@@ -268,6 +275,8 @@ where
     )
     .await?;
 
+    drop(timer);
+    let _witness = crate::diagnostics::start(crate::diagnostics::Stage::Witness);
     let WitnessData {
         sapling_initial_position,
         orchard_initial_position,

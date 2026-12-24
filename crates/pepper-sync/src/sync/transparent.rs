@@ -11,7 +11,7 @@ use zip32::AccountId;
 
 use crate::client::{self, FetchRequest};
 use crate::config::TransparentAddressDiscovery;
-use crate::engine::{ScanTargetOps, SyncStateOps};
+use crate::engine::SyncStateOps;
 use crate::error::SyncError;
 use crate::keys;
 use crate::keys::transparent::{TransparentAddressId, TransparentScope};
@@ -26,7 +26,9 @@ use super::MAX_REORG_ALLOWANCE;
 /// The search starts at the height returned by [`discovery_start_height`].
 /// Returns the gap addresses.
 // TODO: improve this to not make all the calls at once
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn address_discovery<W: SyncWallet>(
+    discovered: &crate::scan::transactions::DiscoveredTransactions,
     consensus_parameters: &impl consensus::Parameters,
     wallet: Arc<RwLock<W>>,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
@@ -86,9 +88,7 @@ pub(crate) async fn address_discovery<W: SyncWallet>(
         // To summarise, keeping transaction scanning within the scanner is much better co-ordinated and allows us to leverage
         // any new developments to sync state management and scanning. It also separates concerns, with tasks happening in one
         // place and performed once, wherever possible.
-        for (height, tx) in &transactions {
-            scan_targets.insert(ScanTarget::internal(*height, tx.txid()));
-        }
+        discovered.remember(&mut scan_targets, transactions);
     }
 
     let mut scopes = Vec::new();
@@ -143,9 +143,7 @@ pub(crate) async fn address_discovery<W: SyncWallet>(
                     if transactions.is_empty() {
                         unused_address_count += 1;
                     } else {
-                        for (height, tx) in &transactions {
-                            scan_targets.insert(ScanTarget::internal(*height, tx.txid()));
-                        }
+                        discovered.remember(&mut scan_targets, transactions);
                         unused_address_count = 0;
                     }
 

@@ -221,6 +221,7 @@ where
         transactions: spending_transactions,
         dropped_targets: _,
     } = scan_transactions(
+        None,
         fetch_request_sender,
         consensus_parameters,
         ufvks,

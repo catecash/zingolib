@@ -59,25 +59,50 @@ impl LightClient {
 
         let client = self.require_indexer()?.clone();
         let chain_type = self.chain_type();
+        let transaction_peer = if cfg!(target_os = "ios")
+            && chain_type == crate::config::ChainType::CatecashMainnet
+        {
+            self.network.indexer_uri().and_then(|uri| {
+                if uri.scheme_str() != Some("https")
+                    || uri.port_u16().unwrap_or(443) != 443
+                    || uri.path() != "/"
+                    || uri.query().is_some()
+                {
+                    return None;
+                }
+                let peer = match uri.host()? {
+                    "wallet.catecash.com" => "https://wallet2.catecash.com:443",
+                    "wallet2.catecash.com" => "https://wallet.catecash.com:443",
+                    _ => return None,
+                };
+                zl_netutils::GrpcIndexer::new_lazy(http::Uri::from_static(peer)).ok()
+            })
+        } else {
+            None
+        };
         let wallet = self.wallet().clone();
         let sync_mode = self.sync_mode.clone();
         let (progress_sender, progress_receiver) = tokio::sync::watch::channel(None);
         self.sync_progress = progress_receiver;
+        self.sync_diagnostics = Default::default();
+        let diagnostics = self.sync_diagnostics.clone();
         let sync_handle = tokio::spawn(async move {
             // The engine times its own span, so a measurement reads one
             // clock inside the task that does the work rather than polling
             // a status or watching a prompt redraw.
             let started = std::time::Instant::now();
             tracing::info!("{SYNC_SPAN_OPEN}");
-            let outcome = pepper_sync::sync(
-                client,
-                &chain_type,
-                wallet,
-                sync_mode,
-                progress_sender,
-                sync_config,
-            )
-            .await;
+            let outcome = diagnostics
+                .scope(pepper_sync::sync::sync_with_transaction_peer(
+                    client,
+                    transaction_peer,
+                    &chain_type,
+                    wallet,
+                    sync_mode,
+                    progress_sender,
+                    sync_config,
+                ))
+                .await;
             tracing::info!(
                 "{SYNC_SPAN_CLOSE} {}ms {}",
                 started.elapsed().as_millis(),
@@ -167,6 +192,11 @@ impl LightClient {
     // sync status. this will be from the sync state stored in the wallet, either new or restored from file.
     pub fn latest_sync_status(&self) -> Option<pepper_sync::sync::SyncStatus> {
         self.sync_progress.borrow().clone()
+    }
+
+    /// Sample the current sync session's work between published batches.
+    pub fn sync_diagnostics(&self) -> pepper_sync::diagnostics::Counters {
+        self.sync_diagnostics.snapshot()
     }
 
     /// Subscribes to the status updates the sync engine pushes during the Sync Session the

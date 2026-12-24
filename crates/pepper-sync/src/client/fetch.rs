@@ -25,15 +25,74 @@ use zl_netutils::lightwallet_protocol::{GetSubtreeRootsArg, SubtreeRoot};
 /// prioritisation and fetching from the server.
 /// Returns the data specified in the [`self::FetchRequest`] variant via the provided [`tokio::sync::oneshot::Sender`].
 ///
-/// Allows all requests to the server to be handled from a single task for efficiency and also enables
-/// request prioritisation for further performance enhancement
+/// Keeps chain and stream requests on the selected indexer. Each transaction
+/// lane serves one request at a time and shares the fetcher's lifetime.
 pub(crate) async fn fetch<C>(
+    fetch_request_receiver: UnboundedReceiver<FetchRequest>,
+    client: C,
+    transaction_peer: Option<C>,
+    chain_name: String,
+) where
+    C: Clone + Indexer + TransparentIndexer + Sync + Send + 'static,
+{
+    let Some(mut peer) = transaction_peer else {
+        dispatch(fetch_request_receiver, client, None).await;
+        return;
+    };
+    let (sender, mut requests) = tokio::sync::mpsc::channel::<TransactionRead>(1);
+    let mut fallback = client.clone();
+    let secondary = async move {
+        let mut ready = false;
+        while let Some((reply, txid)) = requests.recv().await {
+            if reply.is_closed() {
+                continue;
+            }
+            if !ready && !requests.is_closed() {
+                ready = matches!(
+                    tokio::time::timeout(
+                        UNARY_RPC_TIMEOUT,
+                        super::check_lightwallet_protocol_version(&mut peer),
+                    ).await,
+                    Ok(Ok(name)) if !name.is_empty() && name == chain_name
+                );
+                if !ready {
+                    tracing::warn!("Transaction peer unavailable or on a different chain");
+                    requests.close();
+                }
+            }
+            if ready {
+                let response = {
+                    let _timer = crate::diagnostics::start(crate::diagnostics::Stage::TransactionRpc);
+                    tokio::time::timeout(UNARY_RPC_TIMEOUT, get_transaction(&mut peer, txid)).await
+                };
+                if let Ok(Ok(transaction)) = response {
+                    let _ = reply.send(Ok(transaction));
+                    continue;
+                }
+                tracing::warn!("Retrying transaction on the selected indexer");
+                ready = false;
+                requests.close();
+            }
+            fetch_from_server(&mut fallback, FetchRequest::Transaction(reply, txid)).await;
+        }
+    };
+    tokio::join!(dispatch(fetch_request_receiver, client, Some(sender)), secondary);
+}
+
+type TransactionRead = (
+    tokio::sync::oneshot::Sender<Result<RawTransaction, tonic::Status>>,
+    TxId,
+);
+
+async fn dispatch<C>(
     mut fetch_request_receiver: UnboundedReceiver<FetchRequest>,
     mut client: C,
+    peer: Option<tokio::sync::mpsc::Sender<TransactionRead>>,
 ) where
     C: Clone + Indexer + TransparentIndexer + Sync + Send + 'static,
 {
     let mut fetch_request_queue: Vec<FetchRequest> = Vec::new();
+    let mut prefer_peer = false;
 
     loop {
         // `fetcher` returns `Ok` here when all requests have successfully been fetched and the
@@ -44,8 +103,21 @@ pub(crate) async fn fetch<C>(
 
         let fetch_request = select_fetch_request(&mut fetch_request_queue);
 
-        if let Some(request) = fetch_request {
-            fetch_from_server(&mut client, request).await;
+        match fetch_request {
+            Some(FetchRequest::Transaction(reply, txid)) => {
+                if prefer_peer
+                    && let Some(peer) = &peer
+                    && let Ok(slot) = peer.try_reserve()
+                {
+                    slot.send((reply, txid));
+                    prefer_peer = false;
+                    continue;
+                }
+                prefer_peer = true;
+                fetch_from_server(&mut client, FetchRequest::Transaction(reply, txid)).await;
+            }
+            Some(request) => fetch_from_server(&mut client, request).await,
+            None => {}
         }
     }
 }
@@ -107,6 +179,7 @@ where
             let _ignore_error = sender.send(block_id);
         }
         FetchRequest::CompactBlock(sender, block_height) => {
+            let _timer = crate::diagnostics::start(crate::diagnostics::Stage::BlockRpc);
             tracing::debug!("Fetching compact block. {:?}", &block_height);
             let block = get_block(client, block_height).await;
             let _ignore_error = sender.send(block);
@@ -126,6 +199,7 @@ where
             let _ignore_error = sender.send(block_stream);
         }
         FetchRequest::SubtreeRoots(sender, start_index, shielded_protocol, max_entries) => {
+            let _timer = crate::diagnostics::start(crate::diagnostics::Stage::RootsRpc);
             tracing::debug!(
                 "Fetching subtree roots. start index: {}. shielded protocol: {}",
                 start_index,
@@ -136,16 +210,20 @@ where
             let _ignore_error = sender.send(subtree_roots);
         }
         FetchRequest::TreeState(sender, block_height) => {
+            let _timer = crate::diagnostics::start(crate::diagnostics::Stage::TreeRpc);
             tracing::debug!("Fetching tree state. {:?}", &block_height);
             let tree_state = get_tree_state(client, block_height).await;
             let _ignore_error = sender.send(tree_state);
         }
         FetchRequest::Transaction(sender, txid) => {
             tracing::debug!("Fetching transaction. {:?}", txid);
+            let timer = crate::diagnostics::start(crate::diagnostics::Stage::TransactionRpc);
             let transaction = get_transaction(client, txid).await;
+            drop(timer);
             let _ignore_error = sender.send(transaction);
         }
         FetchRequest::UtxoMetadata(sender, (addresses, start_height)) => {
+            let _timer = crate::diagnostics::start(crate::diagnostics::Stage::UtxoRpc);
             tracing::debug!(
                 "Fetching unspent transparent output metadata from {:?} for addresses:\n{:?}",
                 &start_height,
@@ -155,6 +233,7 @@ where
             let _ignore_error = sender.send(utxo_metadata);
         }
         FetchRequest::TransparentAddressTxs(sender, (address, block_range)) => {
+            let _timer = crate::diagnostics::start(crate::diagnostics::Stage::AddressRpc);
             tracing::debug!(
                 "Fetching raw transactions in block range {:?} for address {:?}",
                 &block_range,

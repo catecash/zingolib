@@ -33,9 +33,13 @@ use crate::{
 
 use super::{ScanResults, scan};
 
-const MAX_WORKER_POOLSIZE: usize = 2;
+const MAX_WORKER_POOLSIZE: usize = 20;
 const MAX_LOAD_NULLIFIERS: usize = 2usize.pow(14);
+// Bound work between published ranges when transparent history dominates.
+// Keep all transactions from a single block together.
+const MAX_LOAD_KNOWN_TRANSACTIONS: usize = 128;
 
+use crate::diagnostics::{self, Stage};
 use zl_netutils::time::{SCANNER_SHUTDOWN_TIMEOUT, STREAM_MSG_TIMEOUT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +139,7 @@ pub(crate) struct Scanner<P> {
     consensus_parameters: P,
     ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
     transparent_gap_limit: u32,
+    pub(crate) discovered: super::transactions::DiscoveredTransactions,
     pub(crate) transparent_gap_addresses: HashMap<String, TransparentAddressId>,
 }
 
@@ -164,6 +169,7 @@ where
             consensus_parameters,
             ufvks,
             transparent_gap_limit,
+            discovered: Default::default(),
             transparent_gap_addresses: HashMap::new(),
         }
     }
@@ -270,7 +276,7 @@ where
             self.ufvks.clone(),
             self.transparent_gap_limit,
         );
-        worker.run(max_outputs);
+        worker.run(max_outputs, self.discovered.clone());
         self.workers.push(worker);
         self.unique_id += 1;
     }
@@ -301,9 +307,8 @@ where
     /// Updates the scanner.
     ///
     /// Creates a new scan task and sends to loader if it's idle.
-    /// The loader will stream compact blocks into the scan task, splitting the scan task when the maximum number of
-    /// outputs is reached. When a scan task is ready it is stored in the loader ready to be taken by an idle scan
-    /// worker for scanning.
+    /// The loader splits compact blocks into loads by shielded outputs, nullifiers and known
+    /// transactions. Each load goes to an idle scan worker.
     /// When verification is still in progress, only scan tasks with `Verify` scan priority are created.
     /// When all ranges are scanned, the loader, idle workers and mempool are shutdown.
     pub(crate) async fn update<W>(
@@ -382,6 +387,7 @@ where
             "the scanner launches its loader before its first update and takes it only at shutdown",
         );
         if let Some(load) = loader.load.take() {
+            loader.dispatch_wait = None;
             worker.add_scan_task(load);
         }
     }
@@ -411,6 +417,7 @@ where
                     self.load_order
                         .track(scan_task.task_id, scan_task.scan_range.block_range().start);
                     self.next_task_id = self.next_task_id.next();
+                    diagnostics::range("selected", u32::from(scan_task.scan_range.block_range().start), u32::from(scan_task.scan_range.block_range().end) - 1);
                     loader.add_scan_task(scan_task);
                 } else if wallet.get_sync_state()?.scan_complete() {
                     // if sync is complete, all nullifiers will have been re-fetched so this note metadata can be discarded.
@@ -434,6 +441,7 @@ where
 struct Loader<P> {
     runner: ScanTaskRunner<Result<(), ServerError>>,
     load: Option<ScanTask>,
+    dispatch_wait: Option<diagnostics::Operation>,
     consensus_parameters: P,
     load_receiver: Option<mpsc::Receiver<ScanTask>>,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
@@ -450,6 +458,7 @@ where
         Self {
             runner: ScanTaskRunner::new(),
             load: None,
+            dispatch_wait: None,
             consensus_parameters,
             load_receiver: None,
             fetch_request_sender,
@@ -468,7 +477,7 @@ where
         let fetch_request_sender = self.fetch_request_sender.clone();
         let consensus_parameters = self.consensus_parameters.clone();
 
-        let handle: JoinHandle<Result<(), ServerError>> = tokio::spawn(async move {
+        let handle: JoinHandle<Result<(), ServerError>> = diagnostics::spawn(async move {
             // save seam blocks between scan tasks for linear scanning continuity checks
             // during non-linear scanning the wallet blocks from the scanned ranges will already be saved in the wallet
             let mut previous_task_first_block: Option<WalletBlock> = None;
@@ -478,7 +487,9 @@ where
                 let fetch_nullifiers_only =
                     scan_task.scan_range.priority() == ScanPriority::ScannedWithoutMapping;
 
+                let _stream = diagnostics::start(Stage::BlockStream);
                 let mut retry_height = scan_task.scan_range.block_range().start;
+                let mut load_known_transactions = 0;
                 let mut load_sapling_output_count = 0;
                 let mut load_orchard_output_count = 0;
                 let mut load_ironwood_output_count = 0;
@@ -512,7 +523,9 @@ where
                     }
                 };
 
+                let mut first_read = diagnostics::start(Stage::FirstBlock);
                 loop {
+                    let timer = crate::diagnostics::start(crate::diagnostics::Stage::BlockRead);
                     let msg_res: Result<Option<CompactBlock>, tonic::Status> =
                         match tokio::time::timeout(STREAM_MSG_TIMEOUT, block_stream.message()).await
                         {
@@ -528,6 +541,7 @@ where
                             if e.code() == tonic::Code::DeadlineExceeded
                                 || e.message().contains("Unexpected EOF decoding stream.") =>
                         {
+                            diagnostics::update(|d| d.retries += 1);
                             tokio::time::sleep(Duration::from_secs(3)).await;
 
                             block_stream = match open_block_stream(
@@ -584,6 +598,8 @@ where
                         }
                     };
 
+                    drop(timer);
+                    drop(first_read.take());
                     let Some(compact_block) = maybe_block else {
                         break;
                     };
@@ -652,6 +668,18 @@ where
                         load_ironwood_output_count += current_block_ironwood_output_count;
                     }
 
+                    let height = block::get_compact_height(&compact_block);
+                    let block_known_transactions = if fetch_nullifiers_only {
+                        0
+                    } else {
+                        scan_task
+                            .scan_targets
+                            .range(ScanTarget::new(height, None)..ScanTarget::new(height + 1, None))
+                            .filter(|target| target.txid().is_some())
+                            .count()
+                    };
+                    load_known_transactions += block_known_transactions;
+
                     if (load_sapling_output_count
                         + load_orchard_output_count
                         + load_ironwood_output_count
@@ -659,24 +687,22 @@ where
                         || load_sapling_nullifier_count
                             + load_orchard_nullifier_count
                             + load_ironwood_nullifier_count
-                            > MAX_LOAD_NULLIFIERS)
-                        && splittable_at(
-                            &scan_task.scan_range,
-                            block::get_compact_height(&compact_block),
-                        )
+                            > MAX_LOAD_NULLIFIERS
+                        || load_known_transactions > MAX_LOAD_KNOWN_TRANSACTIONS)
+                        && splittable_at(&scan_task.scan_range, height)
                     {
+                        let split = diagnostics::start(Stage::Split);
                         let (full_load, new_load) = scan_task
-                            .clone()
-                            .split(
-                                &consensus_parameters,
-                                fetch_request_sender.clone(),
-                                block::get_compact_height(&compact_block),
-                            )
+                            .split(&consensus_parameters, fetch_request_sender.clone(), height)
                             .await?;
 
+                        drop(split);
+                        let handoff = diagnostics::start(Stage::Handoff);
                         let _ignore_error = load_sender.send(full_load).await;
+                        drop(handoff);
 
                         scan_task = new_load;
+                        load_known_transactions = block_known_transactions;
                         load_sapling_output_count = current_block_sapling_output_count;
                         load_orchard_output_count = current_block_orchard_output_count;
                         load_ironwood_output_count = current_block_ironwood_output_count;
@@ -685,10 +711,12 @@ where
                         load_ironwood_nullifier_count = current_block_ironwood_nullifier_count;
                     }
 
-                    retry_height = block::get_compact_height(&compact_block) + 1;
+                    diagnostics::update(|d| d.block(u32::from(height)));
+                    retry_height = height + 1;
                     scan_task.compact_blocks.push(compact_block);
                 }
 
+                let _handoff = diagnostics::start(Stage::Handoff);
                 let _ignore_error = load_sender.send(scan_task).await;
             }
 
@@ -719,6 +747,7 @@ where
         {
             let arrived = (load.task_id, load.scan_range.block_range().end);
             self.runner.arrived(&arrived);
+            self.dispatch_wait = diagnostics::start(Stage::QueueLoad);
             self.load = Some(load);
         }
     }
@@ -806,6 +835,7 @@ async fn open_block_stream(
     fetch_nullifiers_only: bool,
     transparent_scan_floor: BlockHeight,
 ) -> Result<tonic::Streaming<CompactBlock>, ServerError> {
+    let _open = diagnostics::start(Stage::OpenStream);
     if fetch_nullifiers_only {
         client::get_nullifier_range(fetch_request_sender, block_range).await
     } else {
@@ -871,7 +901,7 @@ where
     ///
     /// Waits for a scan task and then calls [`crate::scan::scan`] on the given range.
     // TODO: max_outputs can be moved to scan worker field
-    fn run(&mut self, max_outputs: usize) {
+    fn run(&mut self, max_outputs: usize, discovered: super::transactions::DiscoveredTransactions) {
         let (scan_task_sender, mut scan_task_receiver) = mpsc::channel::<ScanTask>(1);
 
         let scan_results_sender = self.scan_results_sender.clone();
@@ -880,7 +910,7 @@ where
         let ufvks = self.ufvks.clone();
         let transparent_gap_limit = self.transparent_gap_limit;
 
-        let handle = tokio::spawn(async move {
+        let handle = diagnostics::spawn(async move {
             while let Some(scan_task) = scan_task_receiver.recv().await {
                 let load = ScanLoad {
                     task_id: scan_task.task_id,
@@ -888,15 +918,47 @@ where
                     chain_height: scan_task.chain_height,
                     highest_scanned_height: scan_task.highest_scanned_height,
                 };
-                let scan_results = scan(
-                    fetch_request_sender.clone(),
-                    &consensus_parameters,
-                    &ufvks,
-                    scan_task,
-                    max_outputs,
-                    transparent_gap_limit,
+                let _batch = diagnostics::start(Stage::Batch);
+                let key = (
+                    load.task_id.0,
+                    u32::from(load.scan_range.block_range().start),
+                );
+                let last = u32::from(load.scan_range.block_range().end) - 1;
+                let known = scan_task
+                    .scan_targets
+                    .iter()
+                    .filter(|t| t.txid().is_some())
+                    .count() as u64;
+                let scan_results = diagnostics::batch_scope(
+                    key,
+                    last,
+                    known,
+                    scan(
+                        &discovered,
+                        fetch_request_sender.clone(),
+                        &consensus_parameters,
+                        &ufvks,
+                        scan_task,
+                        max_outputs,
+                        transparent_gap_limit,
+                    ),
                 )
                 .await;
+                diagnostics::phase(
+                    key,
+                    if scan_results.is_ok() {
+                        "Finished"
+                    } else {
+                        "Failed"
+                    },
+                );
+                diagnostics::update(|d| {
+                    if scan_results.is_ok() {
+                        d.finished += 1;
+                    } else {
+                        d.errors += 1;
+                    }
+                });
                 let _ignore_error = scan_results_sender.send((load, scan_results));
             }
         });
@@ -951,6 +1013,10 @@ where
 pub(crate) struct TaskId(u64);
 
 impl TaskId {
+    pub(crate) fn number(self) -> u64 {
+        self.0
+    }
+
     /// Returns the identity of the first task a scanner selects.
     pub(crate) fn first() -> Self {
         TaskId(0)
@@ -983,6 +1049,8 @@ fn load_admitted(scanning_workers: usize, held_results: usize) -> bool {
 // known to the wallet before the spends of any higher load are located.
 #[derive(Debug, Default)]
 struct LoadOrder {
+    // Time during which completed results are waiting for a lower load.
+    order_wait: Option<diagnostics::Operation>,
     // the start of the load each tracked task releases next.
     next_load_start: BTreeMap<TaskId, BlockHeight>,
     // results of loads above their task's next load, keyed by task and load start.
@@ -1021,6 +1089,14 @@ impl LoadOrder {
             released.push((load, scan_results));
         }
 
+        for (task, first) in self.held.keys() {
+            diagnostics::phase((task.0, u32::from(*first)), "Waiting for earlier batch");
+        }
+        if self.held.is_empty() {
+            self.order_wait = None;
+        } else if self.order_wait.is_none() {
+            self.order_wait = diagnostics::start(Stage::OrderWait);
+        }
         released
     }
 
@@ -1034,6 +1110,9 @@ impl LoadOrder {
             .retain(|task_id, _| in_flight_tasks.contains_key(task_id));
         self.held
             .retain(|(task_id, _), _| in_flight_tasks.contains_key(task_id));
+        if self.held.is_empty() {
+            self.order_wait = None;
+        }
     }
 }
 

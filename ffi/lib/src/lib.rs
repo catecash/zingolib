@@ -2783,26 +2783,79 @@ pub fn sync_caught_up() -> Result<String, ZingolibError> {
 /// otherwise contend for on every app poll.
 #[uniffi::export]
 fn status_sync() -> Result<String, ZingolibError> {
-    let (published, wallet) = with_initialized_lightclient_read(|lightclient| {
+    let (published, wallet, metrics) = with_initialized_lightclient_read(|lightclient| {
         Ok((
             lightclient.latest_sync_status(),
             std::sync::Arc::clone(lightclient.wallet()),
+            lightclient.sync_diagnostics(),
         ))
     })?;
-    if let Some(published) = published {
-        return Ok(json::JsonValue::from(sync_progress::SyncProgress::from(published)).pretty(2));
-    }
-    with_panic_guard(panic::AssertUnwindSafe(|| {
-        RT.block_on(async {
-            let guard = wallet.read().await;
-            match pepper_sync::sync_status(&*guard).await {
-                Ok(status) => {
-                    Ok(json::JsonValue::from(sync_progress::SyncProgress::from(status)).pretty(2))
-                }
-                Err(e) => Err(ZingolibError::sync(&e)),
+    let status = match published {
+        Some(status) => status,
+        None => with_panic_guard(panic::AssertUnwindSafe(|| {
+            RT.block_on(async {
+                let guard = wallet.read().await;
+                pepper_sync::sync_status(&*guard)
+                    .await
+                    .map_err(|e| ZingolibError::sync(&e))
+            })
+        }))?,
+    };
+    let mut result = json::JsonValue::from(sync_progress::SyncProgress::from(status));
+    let timings: Vec<json::JsonValue> = metrics
+        .timings
+        .iter()
+        .map(|t| {
+            json::object! {
+                method: t.method, name: t.name, start: t.start, end: t.end, count: t.count,
+                max_us: t.max_us, max_start: t.max_start, max_end: t.max_end, slow: t.slow,
+                last_us: t.last_us, total_us: t.total_us, active: t.active, age_ms: t.age_ms,
             }
         })
-    }))
+        .collect();
+    let batches: Vec<json::JsonValue> = metrics
+        .batches
+        .iter()
+        .map(|b| {
+            json::object! {
+                task: b.task, first: b.first, last: b.last, started: b.started, phase: b.phase,
+                changed: b.changed, known: b.known, targets: b.targets, fetched: b.fetched, reused: b.reused, checked: b.checked,
+                errors: b.errors, progress: b.progress, finished: b.finished, applied: b.applied,
+            }
+        })
+        .collect();
+    let calls: Vec<json::JsonValue> = metrics.calls.iter().map(|c| json::object! {
+        id: c.id, method: c.method, start: c.start, end: c.end, us: c.us,
+    }).collect();
+    let activity: Vec<json::JsonValue> = metrics.activity.iter().rev().map(|event| json::object! {
+        sequence: event.sequence, time: event.time, stage: event.stage,
+        first: event.first, last: event.last, tx: event.tx.as_deref(),
+        position: event.position, total: event.total,
+    }).collect();
+    result["diagnostics"] = json::object! {
+        activity: activity,
+        last_block: metrics.last_block,
+        checked: metrics.checked,
+        calls: calls,
+        started: metrics.started,
+        batches: batches,
+        snapshot_retries: metrics.snapshot_retries,
+        timings: timings,
+        targets: metrics.targets,
+        blocks: metrics.blocks,
+        retries: metrics.retries,
+        transactions: metrics.transactions,
+        reused: metrics.reused,
+        request_errors: metrics.request_errors,
+        finished: metrics.finished,
+        applied: metrics.applied,
+        errors: metrics.errors,
+        stream_ms: metrics.stream_ms,
+        batch_ms: metrics.batch_ms,
+        transaction_ms: metrics.transaction_ms,
+        apply_ms: metrics.apply_ms,
+    };
+    Ok(result.dump())
 }
 
 #[uniffi::export]
