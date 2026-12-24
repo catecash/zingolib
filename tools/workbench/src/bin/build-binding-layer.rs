@@ -18,7 +18,7 @@ const PROGRAM: &str = "build-binding-layer";
 /// The invocation shape, reported when the arguments do not parse.
 const USAGE: &str = "usage: build-binding-layer <android|kotlin> --out <directory> \
     [android only: --abi <android abi>] [android only: --in-image] \
-    | build-binding-layer ios [--target <ios triple> | --assemble] \
+    | build-binding-layer ios [--target <ios triple> | --assemble | --test-only] \
     | build-binding-layer artifact --commit <commit> \
     | build-binding-layer image";
 
@@ -127,6 +127,7 @@ enum IosPhase {
     Full,
     Slice(IosTarget),
     Assembly,
+    TestOnly,
 }
 
 const IOS_SIMULATORS: [IosTarget; 2] = [
@@ -484,6 +485,7 @@ fn parse(args: &[String]) -> Result<Arguments, Vec<String>> {
                 USAGE.to_string(),
             ])
         }
+        "ios" if flags.len() == 1 && flags[0] == "--test-only" => Platform::Ios(IosPhase::TestOnly),
         "ios" => Platform::Ios(ios_phase(target, assemble)?),
         "kotlin" => Platform::Kotlin,
         other => {
@@ -1199,10 +1201,6 @@ fn ios_plan(roots: &Roots, phase: IosPhase) -> Vec<Step> {
                 ),
                 to: host(binding_layer::DESCRIPTOR_FILE),
             }],
-            vec![Step::XcodeTest {
-                workdir: roots.run_path(binding_layer::SWIFT_CONTRACT_TESTS_DIR),
-                scheme: binding_layer::swift_contract_tests_scheme(),
-            }],
         ];
         steps.into_iter().flatten().collect::<Vec<Step>>()
     };
@@ -1219,6 +1217,10 @@ fn ios_plan(roots: &Roots, phase: IosPhase) -> Vec<Step> {
         ),
         IosPhase::Slice(target) => toolchain_plan(roots, &[target.triple()], slice_steps(target)),
         IosPhase::Assembly => fresh_plan(roots, &[], assembly_steps()),
+        IosPhase::TestOnly => vec![Step::XcodeTest {
+            workdir: roots.run_path(binding_layer::SWIFT_CONTRACT_TESTS_DIR),
+            scheme: binding_layer::swift_contract_tests_scheme(),
+        }],
     }
 }
 
@@ -1683,8 +1685,10 @@ mod tests {
     }
 
     #[test]
-    fn the_ios_plan_ends_with_the_swift_contract_test() -> Result<(), Vec<String>> {
-        let plan = ios_plan(&host_roots()?, IosPhase::Full);
+    fn the_ios_contract_test_runs_only_when_requested() -> Result<(), Vec<String>> {
+        let roots = host_roots()?;
+        assert!(!ios_plan(&roots, IosPhase::Full).iter().any(|step| matches!(step, Step::XcodeTest { .. })));
+        let plan = ios_plan(&roots, IosPhase::TestOnly);
         let Some(Step::XcodeTest { workdir, scheme }) = plan.last() else {
             return Err(vec![
                 "the iOS plan does not end with the Swift contract test".to_string(),
@@ -1882,7 +1886,7 @@ mod tests {
             format!("{OUTSIDE_OUT}/{}", binding_layer::DESCRIPTOR_FILE),
         );
         assert!(copies(&plan).contains(&descriptor));
-        assert!(matches!(plan.last(), Some(Step::XcodeTest { .. })));
+        assert!(!plan.iter().any(|step| matches!(step, Step::XcodeTest { .. })));
         Ok(())
     }
 
